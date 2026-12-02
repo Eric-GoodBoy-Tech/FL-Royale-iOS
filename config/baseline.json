@@ -1,0 +1,29 @@
+{
+  "inputs": [
+    {
+      "id": "onnx_active_il",
+      "path": "evidence/onnx-regen/models/v4_active_il_fullshape_uint8_embedded.onnx",
+      "sha256": "047a7bffade8af9b5414197a9e2af1868e629e9034de227d447cb26a01cd6ea5"
+    },
+    {
+      "id": "onnx_general",
+      "path": "evidence/onnx-regen/models/v4_general_fullshape_uint8_embedded.onnx",
+      "sha256": "bfa2dfdb690830892d45af65a33ab5e8150231d8ea749b46566b6c3dc0a3ca71"
+    },
+    {
+      "id": "onnx_hog26_1",
+      "path": "evidence/onnx-regen/models/v4_hog26_1_fullshape_uint8_embedded.onnx",
+      "sha256": "81337494345592168ad619c962f0a6f564d13b9236e0f51872126273507f9fe3"
+    },
+    {
+      "id": "onnx_hog26_2",
+      "path": "evidence/onnx-regen/models/v4_hog26_2_fullshape_uint8_embedded.onnx",
+      "sha256": "9571e2d84b33b48cf703848e437e3a2af2bbd3ab1721a4003faf7956a5c7b74a"
+    },
+    {
+      "id": "onnx_il",
+      "path": "evidence/onnx-regen/models/v4_il_fullshape_uint8_embedded.onnx",
+      "sha256": "06873bb43ee174b99db87a7eafe39e4a492170fc250a0c74472bbd588dd28b57"
+    }
+  ]
+}

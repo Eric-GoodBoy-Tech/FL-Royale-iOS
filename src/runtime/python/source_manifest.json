@@ -1,0 +1,238 @@
+[
+  {
+    "module": "native_runner.training.v4.factory",
+    "source_sha256": "fdb6f48281b45f42e23237de8791263540eeb48541437f33bb40dadf700b1759",
+    "staged_sha256": "ab47f21f8d928cfbdcb3a6011b024ea9eb492390629c47686924c055ad402524",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.training.v4.tensorizer",
+    "source_sha256": "1400d0e6b4b300f36423965538a504b86b929358b830556bfcc4aa33c1204cbd",
+    "staged_sha256": "debccb3f1e0eca615e4803df485fc3591535e3c17aaf2c1898985a7c5f998726",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.training.tracking",
+    "source_sha256": "1111752cc95166eb59f40278a98dfceb2a72503691e5d52eacb49b717d4feffa",
+    "staged_sha256": "1111752cc95166eb59f40278a98dfceb2a72503691e5d52eacb49b717d4feffa",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.contracts",
+    "source_sha256": "02f979f850bccdcd957ed9f29ff05e75d5ea020f9a3e599314fb6a3509dc0942",
+    "staged_sha256": "02f979f850bccdcd957ed9f29ff05e75d5ea020f9a3e599314fb6a3509dc0942",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.match_factory",
+    "source_sha256": "8ef8552e3c07488dd30ace457437f1631d90d12ae18848039b7b6d900a302ab7",
+    "staged_sha256": "8ef8552e3c07488dd30ace457437f1631d90d12ae18848039b7b6d900a302ab7",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.paths",
+    "source_sha256": "a6a0473006cc45ce44b8435a8ec39f31a63cd9b5fa0b7dc73839ac349d706d7c",
+    "staged_sha256": "a6a0473006cc45ce44b8435a8ec39f31a63cd9b5fa0b7dc73839ac349d706d7c",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.local_config",
+    "source_sha256": "251631f7e5707db539d00a9592887e9cc8da395efe53009e9791116219e2e180",
+    "staged_sha256": "251631f7e5707db539d00a9592887e9cc8da395efe53009e9791116219e2e180",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.battle_env",
+    "source_sha256": "dd6dd604f9b2a0470a4a2b5a3bd72bad41c0e7491b0f81120159d2ddd8eeacfc",
+    "staged_sha256": "5b17409e93bc903884a4e6194c00383fbb45f113e1b523871ebb200f59f80339",
+    "numpy_backend": false,
+    "source_commit": "4c58aef6af2f4aa729a11a6eb139032a9ccf5076"
+  },
+  {
+    "module": "native_runner.ruleset",
+    "source_sha256": "1dad33f98a178ed67aabf5e18d279236556c8d418600505d08cba58da5acc1ea",
+    "staged_sha256": "1dad33f98a178ed67aabf5e18d279236556c8d418600505d08cba58da5acc1ea",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.timeline",
+    "source_sha256": "d87082748951ee27a6c423770650ab5ed8cb41c73ad5563a4279a1fe9815bd4d",
+    "staged_sha256": "d87082748951ee27a6c423770650ab5ed8cb41c73ad5563a4279a1fe9815bd4d",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.competitive_data",
+    "source_sha256": "d12ee4ab54f8083176e4890d88111e80814cc929cfc948ca506cb020724ba395",
+    "staged_sha256": "d12ee4ab54f8083176e4890d88111e80814cc929cfc948ca506cb020724ba395",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.runtime_scope",
+    "source_sha256": "a65b01ffcc6d5dc245503c67e903e0639202c676db74491db357bfefee80847d",
+    "staged_sha256": "a65b01ffcc6d5dc245503c67e903e0639202c676db74491db357bfefee80847d",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.semantic_subset",
+    "source_sha256": "2e00a60c18b3687085fac59d5f3cbedffb92b7e888fa23ace8c2a1e891d07c4b",
+    "staged_sha256": "2e00a60c18b3687085fac59d5f3cbedffb92b7e888fa23ace8c2a1e891d07c4b",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.normal_form_evidence",
+    "source_sha256": "41fb78c9e2220d88abf7614d655facf26f1aa4b9eee88b82ce7afb538ef0fee6",
+    "staged_sha256": "41fb78c9e2220d88abf7614d655facf26f1aa4b9eee88b82ce7afb538ef0fee6",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.card_specs",
+    "source_sha256": "2287150caed709d0791cc25d93c3e0c2a22fe5b58b6ad8f51ec5a8a043118e48",
+    "staged_sha256": "2287150caed709d0791cc25d93c3e0c2a22fe5b58b6ad8f51ec5a8a043118e48",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.projectile_catalog",
+    "source_sha256": "2c1161b3ad0cf5f855685fd2c8bb953b916c6ffc407a07eb17fe535230204c0a",
+    "staged_sha256": "2c1161b3ad0cf5f855685fd2c8bb953b916c6ffc407a07eb17fe535230204c0a",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.card_logic",
+    "source_sha256": "dae16994501bd49490f82fbc9cfcae18b49146ddae89e904100597f0ca94b90f",
+    "staged_sha256": "dae16994501bd49490f82fbc9cfcae18b49146ddae89e904100597f0ca94b90f",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.effect_catalog",
+    "source_sha256": "725af0c09ec87dc44bcf465ef9b94625397142e6725c1ece917f1596532d6238",
+    "staged_sha256": "725af0c09ec87dc44bcf465ef9b94625397142e6725c1ece917f1596532d6238",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.rich_telemetry_adapter",
+    "source_sha256": "d0d70f5a45be7342773aa95bc72706fb6e4b9b8a67850b177b5f6b66f6b11015",
+    "staged_sha256": "fde169aa3506b9726daad87399c6a3f5626a80616c3fa503225453e902be07aa",
+    "numpy_backend": false,
+    "source_commit": "270139f2df7744ef3ce991de39e6d596d79fc66f"
+  },
+  {
+    "module": "native_runner.visibility_runtime",
+    "source_sha256": "edb0e69899a2a9f8a41489d9386d37897e9d24e53098dc75adb840aa6bced3a0",
+    "staged_sha256": "edb0e69899a2a9f8a41489d9386d37897e9d24e53098dc75adb840aa6bced3a0",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.special_movement_runtime",
+    "source_sha256": "e9b9496c4bc3401e4a155f018d8f4daf482d98c15b3c2b23b4d6c0af6e17fc5f",
+    "staged_sha256": "e9b9496c4bc3401e4a155f018d8f4daf482d98c15b3c2b23b4d6c0af6e17fc5f",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.runtime_schema",
+    "source_sha256": "e7d629bca75a27cbda5cc9613ed97f4f51a7392c36da5dae962965db969ad1c0",
+    "staged_sha256": "e7d629bca75a27cbda5cc9613ed97f4f51a7392c36da5dae962965db969ad1c0",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.phase_runtime",
+    "source_sha256": "f422d7d8f133b35bd7ee33dd2e17b8db618e108537851a289c41a352aba69720",
+    "staged_sha256": "f422d7d8f133b35bd7ee33dd2e17b8db618e108537851a289c41a352aba69720",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.character_state_runtime",
+    "source_sha256": "ddd0bc80723ba44ddfa103775a8b18204f60d09dd90db3f0e08088c26f7e253b",
+    "staged_sha256": "ddd0bc80723ba44ddfa103775a8b18204f60d09dd90db3f0e08088c26f7e253b",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.action_movement_runtime",
+    "source_sha256": "b0a255daeef40b9b40710744f8ef50dd0a427a44fa79d41ccc4208c215bfff93",
+    "staged_sha256": "b0a255daeef40b9b40710744f8ef50dd0a427a44fa79d41ccc4208c215bfff93",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.cr_native_env",
+    "source_sha256": "0e59540f5b756683bcb2e0b6c3abaab708ec225d7a2d478b4c79bb7766a5bc37",
+    "staged_sha256": "0e59540f5b756683bcb2e0b6c3abaab708ec225d7a2d478b4c79bb7766a5bc37",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.attestation",
+    "source_sha256": "caa38c00b25969ea9f00b51e8c922b51295c1fc5480017e084137e46f6a17e84",
+    "staged_sha256": "caa38c00b25969ea9f00b51e8c922b51295c1fc5480017e084137e46f6a17e84",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.building_placement_profiles",
+    "source_sha256": "f3294a27a8e9bdcf98b841f09fdaa6ddf612c460c1348bc7af0e2cda5ce7e3fd",
+    "staged_sha256": "f3294a27a8e9bdcf98b841f09fdaa6ddf612c460c1348bc7af0e2cda5ce7e3fd",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.building_semantics",
+    "source_sha256": "71cb3fb29dee74aee1e36749f05c04cf29b0fd1597851a4bf38b86ae7356d05b",
+    "staged_sha256": "71cb3fb29dee74aee1e36749f05c04cf29b0fd1597851a4bf38b86ae7356d05b",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.arena",
+    "source_sha256": "07f19d7f2a6f710e02e6e9956c043b2308385e3e4a23a6cebc79b06bfb9bbb2b",
+    "staged_sha256": "07f19d7f2a6f710e02e6e9956c043b2308385e3e4a23a6cebc79b06bfb9bbb2b",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.training.v4.tensors",
+    "source_sha256": "e502511db6752a37da10302cd56c7abf596999db7bdc31c1fdb91f931ad137c6",
+    "staged_sha256": "e22b5e6f0b9abf6ea2516bbef17db7ea025986c240e91b1157c9efad419be3b0",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.training.v4.mechanics",
+    "source_sha256": "705cec5ef7a416376fc9e53a2a5d76a085a411a097a494cc84c47d2fb81b133c",
+    "staged_sha256": "9cc6d9214bee8ee3aa37d8de456d3561b02f06355125641cdb4b1dec7b44bb01",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.training.v4.catalog",
+    "source_sha256": "73781254bae85d3f8c67804836257e7014ac5116ca7d86106f99b922d5439f1a",
+    "staged_sha256": "1afbda3d9e67964f1d4272204ef5a8bd597fb783b0e5930df0db4b9042f69fa1",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.training.v4.config",
+    "source_sha256": "aea6e2f5472d3e1d8016a313b3ed201bf3ead14040e8a27dfcfe701bffcd7f38",
+    "staged_sha256": "aea6e2f5472d3e1d8016a313b3ed201bf3ead14040e8a27dfcfe701bffcd7f38",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.training.card_features",
+    "source_sha256": "92aa0064402c636a5ca6add5ed7049d6251d9cf3094ed2a0808853bb09322d0b",
+    "staged_sha256": "92aa0064402c636a5ca6add5ed7049d6251d9cf3094ed2a0808853bb09322d0b",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.training.v4.native_actions",
+    "source_sha256": "73cf47fdd25b9875c14b3efa1944ca9d1e88f06238fa1501299bc6af90f283c7",
+    "staged_sha256": "73cf47fdd25b9875c14b3efa1944ca9d1e88f06238fa1501299bc6af90f283c7",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.training.v4.grouping",
+    "source_sha256": "501ea410d54d73d780ed0194f9cd836501522f42893a8fefcef6577ea26576fc",
+    "staged_sha256": "501ea410d54d73d780ed0194f9cd836501522f42893a8fefcef6577ea26576fc",
+    "numpy_backend": false
+  },
+  {
+    "module": "native_runner.training.v4.decoding",
+    "source_sha256": "99e78ec115d0e30752f8a09a1c014e2d48c7e604919534b6a53eb887ef71755b",
+    "staged_sha256": "bf0fcbabaed48bf3f1af9aba5a00a532a46a75a92c6806d9aac0b065d8986093",
+    "numpy_backend": true
+  },
+  {
+    "module": "native_runner.perspective",
+    "source_sha256": "722d650be9fdad8c26a65db95027757bfc523893f640625d80059c68e7278459",
+    "staged_sha256": "722d650be9fdad8c26a65db95027757bfc523893f640625d80059c68e7278459",
+    "numpy_backend": false
+  }
+]

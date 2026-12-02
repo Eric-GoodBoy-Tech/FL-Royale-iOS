@@ -1,0 +1,26 @@
+# MANIFEST.sha256 — src/runtime/models
+#
+# 5 × v4_*_fullshape_uint8_embedded.onnx
+# canonical (on-disk, NOT copied): $CR_DATA_ROOT/evidence/onnx-regen/models/<name>
+# local: this dir holds SYMLINKS to the canonical path (no 296 MB duplicate).
+#
+# verify from repo root (also handles custom data roots without changing links):
+# MODEL_MANIFEST="$PWD/src/runtime/models/MANIFEST.sha256"
+# (cd "${CR_DATA_ROOT:-$HOME/cr-data/porting}/evidence/onnx-regen/models" && shasum -a 256 -c "$MODEL_MANIFEST")
+# size  : every model = 59291766 B (59,291,766) — matches ai-runtime-carry-plan.md §1.3
+# ack   : schema=uint8 embedded; ABI 92-in / 8-out; verified 20/20 (§1.3)
+# measured: 2026-10-12 (this session, shasum -a 256 + stat -f%z on canonical files)
+#
+# sha256                                                            size      id          §1.3 cross-check
+# bfa2dfdb690830892d45af65a33ab5e8150231d8ea749b46566b6c3dc0a3ca71  59291766  general     OK (bfa2dfdb…a3ca71)
+# 047a7bffade8af9b5414197a9e2af1868e629e9034de227d447cb26a01cd6ea5  59291766  active_il   OK (047a7bff…cd6ea5)
+# 06873bb43ee174b99db87a7eafe39e4a492170fc250a0c74472bbd588dd28b57  59291766  il          OK (06873bb4…28b57)
+# 81337494345592168ad619c962f0a6f564d13b9236e0f51872126273507f9fe3  59291766  hog26_1     OK (81337494…07f9fe3)
+# 9571e2d84b33b48cf703848e437e3a2af2bbd3ab1721a4003faf7956a5c7b74a  59291766  hog26_2     OK (9571e2d8…5c7b74a)
+#
+# standard sha256sum lines (machine-verifiable against the symlinks above):
+bfa2dfdb690830892d45af65a33ab5e8150231d8ea749b46566b6c3dc0a3ca71  v4_general_fullshape_uint8_embedded.onnx
+047a7bffade8af9b5414197a9e2af1868e629e9034de227d447cb26a01cd6ea5  v4_active_il_fullshape_uint8_embedded.onnx
+06873bb43ee174b99db87a7eafe39e4a492170fc250a0c74472bbd588dd28b57  v4_il_fullshape_uint8_embedded.onnx
+81337494345592168ad619c962f0a6f564d13b9236e0f51872126273507f9fe3  v4_hog26_1_fullshape_uint8_embedded.onnx
+9571e2d84b33b48cf703848e437e3a2af2bbd3ab1721a4003faf7956a5c7b74a  v4_hog26_2_fullshape_uint8_embedded.onnx
