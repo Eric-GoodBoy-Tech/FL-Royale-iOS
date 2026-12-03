@@ -1353,7 +1353,6 @@ std::int32_t combat_deflect_hook(void *area_effect, void *projectile) {
 #include "action_spawn_eta_adapter.inc"
 #include "action_mode1_eta_bridge.inc"
 // Original remaining_runtime_telemetry.inc:521-561 and 928-984 combat portion.
-constexpr std::uint64_t kAreaEffectObjectTickOffset=0x607cec;
 static void (*g_original_area_effect_tick)(void*)=nullptr;
 struct AreaTickSpawnContext {bool active=false;CombatCaptureContext capture{};const void* area_pointer=nullptr;std::uint32_t area_native_object_id=0;std::int32_t area_data_global_id=-1;std::uint64_t area_vtable_offset=0;};
 static thread_local AreaTickSpawnContext area_tick_scopes[16]{};
@@ -1375,7 +1374,12 @@ static void apply_area_tick_spawn_provenance(void* object_manager,void* object,C
  if(context.object_manager!=object_manager||context.generation!=pending.capture.generation||context.state_epoch!=pending.capture.state_epoch){reject();return;}
  CombatEntityFact source{};capture_combat_entity(pending.area_pointer,object_manager,&source);std::uint64_t vp=0;std::int32_t source_gid=-1,child_gid=-1;
  if(!source.validated||!source.present||source.native_object_id!=pending.area_native_object_id||source.native_object_id==record->target.native_object_id||source.object_kind!=3||!read_u64(reinterpret_cast<std::uint64_t>(pending.area_pointer),&vp)||vp-image_base!=pending.area_vtable_offset||pending.area_vtable_offset!=0x1422e00||!area_source_data_id(pending.area_pointer,&source_gid)||!area_source_data_id(object,&child_gid)||source_gid!=pending.area_data_global_id){reject();return;}
- record->immediate_source=source;record->source=source;record->spawn_provenance.kind=CombatSpawnProvenanceKind::AreaTickNestedSpawn;record->spawn_provenance.hook_offset=kAreaEffectObjectTickOffset;record->spawn_provenance.source_data_global_id=source_gid;area_source_records.fetch_add(1);
+ record->immediate_source=source;
+ record->source=source;
+ record->spawn_provenance.kind=CombatSpawnProvenanceKind::AreaTickNestedSpawn;
+ record->spawn_provenance.hook_offset=cr_remaining_runtime::kAreaEffectObjectTickOffset;
+ record->spawn_provenance.source_data_global_id=source_gid;
+ area_source_records.fetch_add(1);
  // B05/E16: Android's remaining body publishes the AreaActionSpawn sibling
  // in the same call (remaining_runtime_telemetry.inc:978-991). The combat
  // record above stays this provider's observable; the remaining consumer

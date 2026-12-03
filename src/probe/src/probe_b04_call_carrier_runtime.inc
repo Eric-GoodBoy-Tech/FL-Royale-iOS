@@ -113,7 +113,6 @@ struct B04CallContext {
   std::uint64_t action_runtime = 0;
   std::uint64_t action_data = 0;
   std::uint64_t source = 0;
-  std::uint64_t runtime_vptr_offset = 0;
   std::int32_t chain_index = -1;
   std::int32_t state_before = -1;
   std::int32_t timeline_before = 0;
@@ -742,11 +741,12 @@ void b04_pre_row(std::uint32_t row, const std::uint64_t *args, std::uint64_t lr)
       context->accepted = accepted;
       if (!accepted) return;
       context->action_identity.action_data_global_id = identity.action_data_global_id;
-      context->action_identity.action_class_vtable_offset = identity.action_class_vtable_offset;
+      // Native class admission above uses the iOS RVA. The event uses the
+      // corresponding Android v1 class identity.
+      context->action_identity.action_class_vtable_offset = b04_anchor("kCanonicalActionGoldenKnightDataVtable");
       context->action_identity.action_name_size = static_cast<std::size_t>(identity.action_name_size);
       std::memcpy(context->action_identity.action_name, identity.action_name,
                   context->action_identity.action_name_size + 1);
-      context->runtime_vptr_offset = static_cast<std::uint64_t>(runtime_offset);
       context->chain_index = chain;
       context->have_source = true;
       context->have_target = true;
@@ -782,7 +782,7 @@ void b04_pre_row(std::uint32_t row, const std::uint64_t *args, std::uint64_t lr)
       context->source = source;
       if (!accepted) return;
       context->action_identity.action_data_global_id = identity.action_data_global_id;
-      context->action_identity.action_class_vtable_offset = identity.action_class_vtable_offset;
+      context->action_identity.action_class_vtable_offset = b04_anchor("kCanonicalActionWarpDataVtable");
       context->action_identity.action_name_size = static_cast<std::size_t>(identity.action_name_size);
       std::memcpy(context->action_identity.action_name, identity.action_name,
                   context->action_identity.action_name_size + 1);
@@ -1107,7 +1107,8 @@ void b04_post_row(std::uint32_t row, const B04CallContext &context, std::uint64_
       record.caller_offset = b04_family_caller(row, context.lr);
       copy_action_movement_identity(context.action_identity, &record);
       record.has_runtime_class = true;
-      record.runtime_class_vtable_offset = static_cast<std::int64_t>(context.runtime_vptr_offset);
+      record.runtime_class_vtable_offset =
+          static_cast<std::int64_t>(b04_anchor("kCanonicalActionGoldenKnightRuntimeVtable"));
       record.before = context.source_fact;
       record.after = source_after;
       record.target = context.target_fact;
@@ -1219,8 +1220,10 @@ void b04_post_row(std::uint32_t row, const B04CallContext &context, std::uint64_
       record.generation = context.generation;
       record.state_epoch = context.state_epoch;
       record.tick = context.tick;
+      // Admission verifies the native iOS caller. The v1 event identifies
+      // that call edge with the canonical hook and caller offsets.
       record.hook_offset = b04_anchor("kCanonicalSpecialExecuteHook");
-      record.caller_offset = b04_family_caller(row, context.lr);
+      record.caller_offset = b04_anchor("kCanonicalSpecialCaller");
       record.before = context.source_fact;
       record.after = source_after;
       record.target = context.target_fact;

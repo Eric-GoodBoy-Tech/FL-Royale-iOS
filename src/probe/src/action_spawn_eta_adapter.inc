@@ -128,7 +128,7 @@ static bool apply_action_spawn_provenance(void* manager,void* object,CombatRawRe
   action_source_records.fetch_add(1,std::memory_order_relaxed);
   record->source=result.source;record->immediate_source=result.source;
   record->spawn_provenance.kind=CombatSpawnProvenanceKind::ActionSpawnToLocation;
-  record->spawn_provenance.hook_offset=0x597fb0;
+  record->spawn_provenance.hook_offset=cr_remaining_runtime::kActionSpawnToLocationExecuteOffset;
   record->spawn_provenance.source_data_global_id=result.source_data_global_id;
   // B05/E16: deliver the validated frame to the remaining consumer at the
   // same position Android's remaining observer republishes AreaActionSpawn

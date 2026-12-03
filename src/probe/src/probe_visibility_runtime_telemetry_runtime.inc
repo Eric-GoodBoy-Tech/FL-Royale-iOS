@@ -62,9 +62,9 @@ constexpr std::uint64_t kBuffApplyOffset = 0x00f5a2d4;
 // value is resolved from the attested kBuffApplyOnlyCallOffset /
 // kBuffRemoveOnlyCallOffset anchors (0x644464 / 0x6438d0) + 4, so these
 // Android constants stay as the canonical wire reference only.
-[[maybe_unused]] constexpr std::uint64_t kBuffApplyOnlyCallOffset = 0x00f59ea8;
+constexpr std::uint64_t kBuffApplyOnlyCallOffset = 0x00f59ea8;
 constexpr std::uint64_t kBuffRemoveOffset = 0x00f5a578;
-[[maybe_unused]] constexpr std::uint64_t kBuffRemoveOnlyCallOffset = 0x00f59304;
+constexpr std::uint64_t kBuffRemoveOnlyCallOffset = 0x00f59304;
 
 // iOS build-time recorder for the visibility remove edge. This is NOT the
 // Android wire identity above: telemetry-3 SITES[16] (kBuffRemove) rewrites
@@ -331,6 +331,17 @@ bool visibility_subject_is_committed(const Capture &capture, std::int32_t native
 
 // Android 277-296.
 std::uint64_t publish_visibility_runtime_record(TelemetryVisibilityEvent record) {
+  // The commits verify the measured iOS return address. Encode the matching
+  // Android v1 caller identity at the shared publication boundary.
+  const bool applied = record.kind == 1 && record.hook_offset == kBuffApplyOffset;
+  const bool removed = record.kind == 2 && record.hook_offset == kBuffRemoveOffset;
+  if (applied || removed) {
+    const VisibilityMutationKind kind = applied ? VisibilityMutationKind::Apply : VisibilityMutationKind::Remove;
+    const std::uint64_t native_caller = visibility_expected_caller_offset(kind);
+    if (native_caller != 0 && record.caller_offset == native_caller) {
+      record.caller_offset = (applied ? kBuffApplyOnlyCallOffset : kBuffRemoveOnlyCallOffset) + 4;
+    }
+  }
   visibility_refresh_epoch(record.generation, record.state_epoch);
   const std::uint64_t sequence = g_visibility_ring.next_sequence.fetch_add(1, std::memory_order_acq_rel);
   record.sequence = sequence;
