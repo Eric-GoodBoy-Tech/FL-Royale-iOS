@@ -66,7 +66,7 @@ Set `FLROYALE_ONNXRUNTIME_FRAMEWORK` in the same CMake configuration to build `l
 
 ## License
 
-Original code and changes for this port are licensed under the [MIT License]. Upstream code retains its [Apache 2.0 license]. See [NOTICE] for attribution.
+Original code and changes for this port are licensed under the [MIT-NC License] (non-commercial use only; commercial use requires separate permission). Upstream code retains its [Apache 2.0 license]. See [NOTICE] for attribution.
 
 [FL Royale]: https://github.com/Jaasssoooonnnnn/FL-Royale
 [Releases]: https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases
@@ -75,6 +75,6 @@ Original code and changes for this port are licensed under the [MIT License]. Up
 [Python for macOS]: https://www.python.org/downloads/macos/
 [Python for iOS]: https://github.com/beeware/Python-Apple-support/releases/tag/3.12-b10
 [ONNX Runtime for iOS]: https://onnxruntime.ai/docs/install/#install-on-ios
-[MIT License]: LICENSE
+[MIT-NC License]: LICENSE
 [Apache 2.0 license]: LICENSE-APACHE
 [NOTICE]: NOTICE
