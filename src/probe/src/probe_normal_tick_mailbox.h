@@ -101,6 +101,7 @@ struct CaptureHooks {
   std::int64_t (*monotonic_now_ns)();
   int max_observed_objects = kMaxObservedObjects;
   std::size_t full_observation_response_bytes = kFullObservationResponseBytes;
+  const char *source = "normal-player";
 };
 
 struct BoundaryHooks {

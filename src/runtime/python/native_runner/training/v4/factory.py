@@ -18,6 +18,7 @@ from ..card_features import HERO_FORM_TO_BASE_CARD
 from ..tracking import DeterministicPublicTracker
 from .catalog import AbilityCatalogV1, CardCatalogV1, EntityArchetypeCatalogV1, normal_mode_card_specs
 from .mechanics import EffectSemanticCatalogV1, MechanicProfileCatalogV1
+from .config import ModelConfigV4
 from .tensorizer import UniversalObservationTensorizerV4
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +91,9 @@ def _public_tracker_v4(bundle: ProductionSemanticBundleV4, decks: tuple[tuple[in
     fallback_cooldown = {owner: next(iter(ability_cooldowns[owner].values()), 50) for owner in (0, 1)}
     return DeterministicPublicTracker(decks={0: decks[0], 1: decks[1]}, card_costs=card_costs, ability_cost_by_owner=fallback_cost, ability_cooldown_ms_by_owner=fallback_cooldown, evolution_cycle_required={card_id: required for values in evolution_cycles.values() for (card_id, required) in values.items()}, evolution_cycle_required_by_owner=evolution_cycles, ability_cost_by_owner_card=ability_costs, ability_cooldown_ms_by_owner_card=ability_cooldowns, ability_max_charges_by_owner_card=ability_charges, ability_form_to_base_card=HERO_FORM_TO_BASE_CARD)
 
-def build_episode_tensorizer_v4(episode: EpisodeConfigV1, *, actor_owner: int, horizontal_mirror: bool=False) -> UniversalObservationTensorizerV4:
+def build_episode_tensorizer_v4(
+    episode: EpisodeConfigV1, *, actor_owner: int, horizontal_mirror: bool = False, config: ModelConfigV4 | None = None
+) -> UniversalObservationTensorizerV4:
     """Build one actor view while retaining both decks in its public tracker.
 
     Offline training builds both actor views and therefore requires exact role
@@ -105,4 +108,4 @@ def build_episode_tensorizer_v4(episode: EpisodeConfigV1, *, actor_owner: int, h
     decks = (episode.deck0, episode.deck1)
     forms = tuple((tuple((int(value) for value in episode.tags.get(f'deck{owner}_form_availability', (0,) * 8))) for owner in (0, 1)))
     roles = tuple((deck_roles_from_form_availability(decks[owner], forms[owner]) for owner in (0, 1)))
-    return UniversalObservationTensorizerV4(actor_owner=actor_owner, card_catalog=bundle.card_catalog, ability_catalog=bundle.ability_catalog, entity_archetype_catalog=bundle.entity_archetype_catalog, effect_catalog=bundle.effect_catalog, card_specs=bundle.card_specs, deck=decks[actor_owner], tracker=_public_tracker_v4(bundle, decks, roles), deck_roles=roles[actor_owner], horizontal_mirror=horizontal_mirror, reject_unknown_public_semantics=True)
+    return UniversalObservationTensorizerV4(actor_owner=actor_owner, card_catalog=bundle.card_catalog, ability_catalog=bundle.ability_catalog, entity_archetype_catalog=bundle.entity_archetype_catalog, effect_catalog=bundle.effect_catalog, card_specs=bundle.card_specs, deck=decks[actor_owner], tracker=_public_tracker_v4(bundle, decks, roles), deck_roles=roles[actor_owner], horizontal_mirror=horizontal_mirror, reject_unknown_public_semantics=True, config=config)

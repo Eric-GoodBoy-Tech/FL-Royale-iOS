@@ -16,6 +16,7 @@
 #include "probe_buildtime_patch_generated.h"
 #include "probe_local_state.h"
 #include "probe_local_session.h"
+#include "probe_replay.h"
 #include "probe_main_battle_button_observer.h"
 #include "probe_log.h"
 #include "probe_protocol.h"
@@ -479,6 +480,13 @@ void bootstrap_once() {
   // any handler is reachable (cr_replay_probe.cpp:9418). The same mapping
   // supplies the listener port at :9329 and the engine-status port field.
   crprobe::initialize_engine_instance();
+#if defined(FIRSTLIGHT_LOCAL_APP)
+  {
+    crprobe::EngineImage image{};
+    crprobe::engine_image(&image);
+    if (image.located) (void)crprobe::replay::install_battle_log(image.base);
+  }
+#endif
   // CU-000176 install_hooks (Android cr_replay_probe.cpp:9150-9317): the
   // ordered nine-entry runner_hooks table segment, installed here - the same
   // position as Android's install_hooks call in initialize_probe_runtime_once

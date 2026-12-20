@@ -1,10 +1,10 @@
 # Build the iOS device product
 
-Run the following Bash commands from the root of this Git checkout on a Mac with Xcode, Python 3, Git, and Make. Select the desired Xcode with `xcode-select` or set `DEVELOPER_DIR`. The reference build used Xcode 27.2 and Python 3.15.2. Allow about 8 GiB for inputs, scratch data, and output.
+Run the following Bash commands from the root of this Git checkout on a Mac with Xcode, Python 3.12 or newer, Git, and Make. Select the desired Xcode with `xcode-select` or set `DEVELOPER_DIR`. Allow about 10 GiB for inputs, scratch data, and output.
 
 ## Prepare the inputs
 
-Use a new data directory outside the checkout. This procedure uses the original iOS client and extracts the five pinned ONNX models and catalog data from the [v1.8-r1 release](https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases/tag/v1.8-r1). It uses CPython 3.12.14 from BeeWare and the iOS device ONNX Runtime 1.30.0 and NumPy 2.5.3 assets attached to [v1.8-r1-ios.2](https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases/tag/v1.8-r1-ios.2). The two iOS assets include their license notices.
+Clone the repository with Git and use a new data directory outside the checkout. The build records its revision and checks the source files. The original client comes from v1.8-r1. The models and catalog are in the iOS revision 3 models ZIP. The build uses CPython 3.12.14 from BeeWare and the iOS device ONNX Runtime 1.30.0 and NumPy 2.5.3 assets attached to [v1.8-r1-ios.2](https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases/tag/v1.8-r1-ios.2). The two iOS assets include their license notices.
 
 ```bash
 set -euo pipefail
@@ -39,24 +39,11 @@ mv "$scratch/original/Payload/NR.app" "$stock/NR.app"
 check_sha efc0701b1d727f1e95136a39b2ade4831aeaae9a97a87e98c14cf3e1d452ccf9 \
   "$stock/NR.app/Nulls Royale"
 
-fetch "$releases/v1.8-r1/FL-Royale-iOS-1.8-r1-install-kit.zip" "$scratch/kit.zip" \
-  be82c64cbb140962e0c6e9792e1ffd7f966aa84b567c259a03eef3e7888edffc
-unzip -p "$scratch/kit.zip" \
-  'FL-Royale-iOS-1.8-r1/ipa/FL-Royale-15.535.13-untagged.ipa' >"$scratch/product.ipa"
-
-extract_pinned() {
-  local manifest="$1" prefix="$2" dest="$3" expected name
-  while read -r expected name; do
-    case "$expected" in ''|'#'*) continue ;; esac
-    unzip -p "$scratch/product.ipa" "$prefix/$name" >"$dest/$name"
-    check_sha "$expected" "$dest/$name"
-  done <"$manifest"
-}
-
-extract_pinned "$repo/src/runtime/models/MANIFEST.sha256" \
-  Payload/NR.app/firstlight "$models"
-extract_pinned "$repo/config/product-competitive-data.sha256" \
-  Payload/NR.app/app/native_runner/data/competitive "$competitive"
+fetch "$releases/v1.8-r1-ios.3/FL-Royale-iOS-models-ios.3.zip" \
+  "$scratch/models.zip" 21c366fc508c53b357c1ee247d803e806aaf9bcaa5c8662592135fb0ae0345ca
+unzip -q "$scratch/models.zip" -d "$CR_DATA_ROOT"
+(cd "$models" && shasum -a 256 -c "$repo/src/runtime/models/MANIFEST.sha256")
+(cd "$competitive" && shasum -a 256 -c "$repo/config/product-competitive-data.sha256")
 
 fetch https://github.com/beeware/Python-Apple-support/releases/download/3.12-b10/Python-3.12-iOS-support.b10.tar.gz \
   "$scratch/python.tar.gz" 18fb042d47b7ec441282eb96da0193e3093de7f02add35f5745d73491c6c0843
@@ -97,4 +84,10 @@ python3 scripts/build-app-product-device.py --preflight-only --data-root "$CR_DA
 make app-product-device CR_DATA_ROOT="$CR_DATA_ROOT" OUT="$out"
 ```
 
-A successful build prints `PRODUCT_STATIC_READY` and writes `NR.app` and `product-manifest.json` to the output directory. The application bundle is ad-hoc signed. To install it, sign it with your own development identity and provisioning profile using the release's installation kit. The [15.535.86 runtime archive](https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases/download/v1.8-r1/runtime-update-15.535.86.tar.gz) is an installation input. Its SHA-256 is `54f36e4e00d1b908aa1afb3c44e28aab238c9aa86a86f569243401d134cfa0b7`.
+A successful build prints `PRODUCT_STATIC_READY` and writes `NR.app` and `product-manifest.json` to the output directory. The application bundle is ad-hoc signed. To install it, sign it with your own development identity and provisioning profile using the release's installation kit. The matching runtime is included in the install kit. See [installation instructions](docs/ios-install-kit.md).
+
+## Host tests
+
+After preparing the inputs, use a Python environment with NumPy installed and run
+`bash tests/run-host.sh` from the checkout. The tests exercise replay navigation,
+independent simulation worlds, review scoring and Everlight observations with synthetic matches.

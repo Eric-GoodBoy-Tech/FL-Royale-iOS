@@ -20,7 +20,7 @@ extern "C" void cr_ios_action_mode1_bridge(void* manager,void* child,std::int32_
  const auto frame=action_spawn::recover_mode1_frame(g_libg_base,raw_address,reinterpret_cast<std::uint64_t>(caller_sp),reinterpret_cast<std::uint64_t>(request_slot),frame_read);
  const auto address=frame.caller;
  const unsigned mask=(address>=g_libg_base&&address-g_libg_base==0x616544?1u:0u)|(option==1?2u:0u)|(commit==0?4u:0u);mode1_header_masks[mask].fetch_add(1,std::memory_order_relaxed);
- action_spawn::Producer<CombatEntityFact> producer{};const bool scoped=g_action_spawn_contract.copy_current_producer(&producer);
+ action_spawn::Producer<CombatEntityFact> producer{};const bool scoped=g_action_spawn_contract.get().copy_current_producer(&producer);
  const auto sample_index=scoped?4+mode1_scope_tuple_next.fetch_add(1,std::memory_order_relaxed):mode1_all_tuple_next.fetch_add(1,std::memory_order_relaxed);
  Mode1TupleSample* sample=nullptr;
  if((scoped&&sample_index<8)||(!scoped&&sample_index<4)){sample=&mode1_tuples[sample_index];auto& s=*sample;s.caller=address;s.raw_caller=raw_address;s.forwarded=frame.forwarded;s.base=g_libg_base;s.option=option;s.commit=commit;s.scope=scoped;s.mode=producer.action_mode;s.source_id=producer.source_native_object_id;}
@@ -39,7 +39,7 @@ extern "C" void cr_ios_action_mode1_bridge(void* manager,void* child,std::int32_
 // the stored execute-scope capture when the exact gate fails, and the live context
 // when the pending table is full.
  const auto identity=action_spawn::read_child_lifetime(child,g_libg_base,child_data,gid,read);
- const auto note=g_action_spawn_contract.note_mode1(action_spawn_epoch(context),manager,child,address-g_libg_base,option,commit,ambient,reinterpret_cast<const void*>(request_data),reinterpret_cast<const void*>(request_source),reinterpret_cast<const void*>(child_data),gid_read,gid,identity);
+ const auto note=g_action_spawn_contract.get().note_mode1(action_spawn_epoch(context),manager,child,address-g_libg_base,option,commit,ambient,reinterpret_cast<const void*>(request_data),reinterpret_cast<const void*>(request_source),reinterpret_cast<const void*>(child_data),gid_read,gid,identity);
  if(note.kind==action_spawn::Mode1Note::Kind::Stored)mode1_stored.fetch_add(1,std::memory_order_relaxed);
- if(note.rejected()){mode1_rejected.fetch_add(1,std::memory_order_relaxed);g_combat_rejected_capture_count.fetch_add(1,std::memory_order_relaxed);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(note.reject.generation,note.reject.state_epoch,note.reject.tick,1426);}
+ if(note.rejected()){mode1_rejected.fetch_add(1,std::memory_order_relaxed);combatEvents().rejected_capture_count.fetch_add(1,std::memory_order_relaxed);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(note.reject.generation,note.reject.state_epoch,note.reject.tick,1426);}
 }

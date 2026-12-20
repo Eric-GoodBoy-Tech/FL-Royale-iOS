@@ -162,11 +162,11 @@ bool remaining_area_eligibility_fast_epoch(std::uint64_t *generation, std::uint6
   // torn lifecycle read cannot publish a (generation, epoch) pair that never
   // existed together, and require the installed/active boundary each attempt.
   for (int attempt = 0; attempt < 2; ++attempt) {
-    const std::uint64_t epoch_before = g_remaining_ring.state_epoch.load(std::memory_order_acquire);
-    const std::uint64_t current_generation = g_remaining_ring.generation.load(std::memory_order_acquire);
-    const std::uint64_t epoch_after = g_remaining_ring.state_epoch.load(std::memory_order_acquire);
+    const std::uint64_t epoch_before = observationEvents().remaining_ring.state_epoch.load(std::memory_order_acquire);
+    const std::uint64_t current_generation = observationEvents().remaining_ring.generation.load(std::memory_order_acquire);
+    const std::uint64_t epoch_after = observationEvents().remaining_ring.state_epoch.load(std::memory_order_acquire);
     if (epoch_before == 0 || epoch_before != epoch_after || current_generation == 0 ||
-        !g_remaining_installed_state || !g_remaining_ring.active.load(std::memory_order_acquire)) {
+        !g_remaining_installed_state || !observationEvents().remaining_ring.active.load(std::memory_order_acquire)) {
       continue;
     }
     *generation = current_generation;
@@ -228,21 +228,21 @@ struct RemainingAreaEligibilityCacheEntry {
   std::uintptr_t source_pointer = 0;
 };
 
-RemainingAreaEligibilityCacheEntry g_remaining_area_eligibility_cache[kRemainingAreaEligibilityCacheCapacity];
-std::uint64_t g_remaining_area_eligibility_cache_generation = 0;
-std::uint64_t g_remaining_area_eligibility_cache_state_epoch = 0;
-std::size_t g_remaining_area_eligibility_cache_eviction_cursor = 0;
+::crprobe::replay::WorldLocal<RemainingAreaEligibilityCacheEntry[kRemainingAreaEligibilityCacheCapacity]> g_remaining_area_eligibility_cache;
+::crprobe::replay::WorldLocal<std::uint64_t> g_remaining_area_eligibility_cache_generation;
+::crprobe::replay::WorldLocal<std::uint64_t> g_remaining_area_eligibility_cache_state_epoch;
+::crprobe::replay::WorldLocal<std::size_t> g_remaining_area_eligibility_cache_eviction_cursor;
 std::atomic_flag g_remaining_area_eligibility_cache_lock = ATOMIC_FLAG_INIT;
 
 void remaining_area_eligibility_cache_refresh_locked(std::uint64_t generation, std::uint64_t state_epoch) {
-  if (g_remaining_area_eligibility_cache_generation == generation &&
-      g_remaining_area_eligibility_cache_state_epoch == state_epoch) {
+  if (g_remaining_area_eligibility_cache_generation.get() == generation &&
+      g_remaining_area_eligibility_cache_state_epoch.get() == state_epoch) {
     return;
   }
-  for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache) entry = {};
-  g_remaining_area_eligibility_cache_generation = generation;
-  g_remaining_area_eligibility_cache_state_epoch = state_epoch;
-  g_remaining_area_eligibility_cache_eviction_cursor = 0;
+  for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache.get()) entry = {};
+  g_remaining_area_eligibility_cache_generation.get() = generation;
+  g_remaining_area_eligibility_cache_state_epoch.get() = state_epoch;
+  g_remaining_area_eligibility_cache_eviction_cursor.get() = 0;
 }
 
 std::size_t remaining_area_eligibility_cache_hash(std::uintptr_t subject_pointer, std::uintptr_t source_pointer,
@@ -270,7 +270,7 @@ bool remaining_area_eligibility_cache_key_matches(const RemainingAreaEligibility
   const std::size_t start = remaining_area_eligibility_cache_hash(subject_pointer, source_pointer, option);
   for (std::size_t step = 0; step < kRemainingAreaEligibilityCacheCapacity; ++step) {
     RemainingAreaEligibilityCacheEntry &entry =
-        g_remaining_area_eligibility_cache[(start + step) & (kRemainingAreaEligibilityCacheCapacity - 1)];
+        g_remaining_area_eligibility_cache.get()[(start + step) & (kRemainingAreaEligibilityCacheCapacity - 1)];
     if (remaining_area_eligibility_cache_key_matches(entry, generation, state_epoch, subject_pointer, source_pointer,
                                                      option)) {
       return &entry;
@@ -285,21 +285,21 @@ bool remaining_area_eligibility_cache_key_matches(const RemainingAreaEligibility
   const std::size_t start = remaining_area_eligibility_cache_hash(subject_pointer, source_pointer, option);
   for (std::size_t step = 0; step < kRemainingAreaEligibilityCacheCapacity; ++step) {
     RemainingAreaEligibilityCacheEntry &entry =
-        g_remaining_area_eligibility_cache[(start + step) & (kRemainingAreaEligibilityCacheCapacity - 1)];
+        g_remaining_area_eligibility_cache.get()[(start + step) & (kRemainingAreaEligibilityCacheCapacity - 1)];
     if (!entry.valid) return &entry;
   }
   RemainingAreaEligibilityCacheEntry &evicted =
-      g_remaining_area_eligibility_cache[g_remaining_area_eligibility_cache_eviction_cursor %
+      g_remaining_area_eligibility_cache.get()[g_remaining_area_eligibility_cache_eviction_cursor.get() %
                                          kRemainingAreaEligibilityCacheCapacity];
-  g_remaining_area_eligibility_cache_eviction_cursor =
-      (g_remaining_area_eligibility_cache_eviction_cursor + 1) % kRemainingAreaEligibilityCacheCapacity;
+  g_remaining_area_eligibility_cache_eviction_cursor.get() =
+      (g_remaining_area_eligibility_cache_eviction_cursor.get() + 1) % kRemainingAreaEligibilityCacheCapacity;
   return &evicted;
 }
 
 [[maybe_unused]] void remaining_area_eligibility_cache_invalidate_pointer(std::uintptr_t object) {
   if (object == 0) return;
   remaining_lock(g_remaining_area_eligibility_cache_lock);
-  for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache) {
+  for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache.get()) {
     if (entry.valid && (entry.subject_pointer == object || entry.source_pointer == object)) entry = {};
   }
   remaining_unlock(g_remaining_area_eligibility_cache_lock);
@@ -309,9 +309,9 @@ bool remaining_area_eligibility_cache_key_matches(const RemainingAreaEligibility
                                                  std::uint32_t native_object_id) {
   if (native_object_id == 0) return;
   remaining_lock(g_remaining_area_eligibility_cache_lock);
-  if (g_remaining_area_eligibility_cache_generation == generation &&
-      g_remaining_area_eligibility_cache_state_epoch == state_epoch) {
-    for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache) {
+  if (g_remaining_area_eligibility_cache_generation.get() == generation &&
+      g_remaining_area_eligibility_cache_state_epoch.get() == state_epoch) {
+    for (RemainingAreaEligibilityCacheEntry &entry : g_remaining_area_eligibility_cache.get()) {
       if (entry.valid &&
           (entry.subject_native_object_id == native_object_id || entry.source_native_object_id == native_object_id)) {
         entry = {};
@@ -400,7 +400,7 @@ struct RemainingActionSpawnContext {
   std::int32_t action_mode = -1;
 };
 
-RemainingLifetimeEntry g_remaining_tracked_lifetimes[kRemainingLifetimeEntryCapacity];
+::crprobe::replay::WorldLocal<RemainingLifetimeEntry[kRemainingLifetimeEntryCapacity]> g_remaining_tracked_lifetimes;
 std::atomic_flag g_remaining_tracked_lifetime_lock = ATOMIC_FLAG_INIT;
 
 // Android 146-160 / 214-215: bounded private context for an exact
@@ -424,11 +424,11 @@ thread_local std::size_t g_remaining_area_tick_spawn_depth = 0;
 
 // Android 196-203: the pending-removal table defers despawn publication
 // until the public object vector proves the captured identity disappeared.
-RemainingLifetimeEntry g_remaining_pending_removals[kRemainingPendingRemovalCapacity];
+::crprobe::replay::WorldLocal<RemainingLifetimeEntry[kRemainingPendingRemovalCapacity]> g_remaining_pending_removals;
 std::atomic_flag g_remaining_pending_removal_lock = ATOMIC_FLAG_INIT;
 
 // Android 200-201: the pending SpawnAttach table.
-RemainingPendingSpawnAttach g_remaining_pending_spawn_attaches[kRemainingPendingSpawnAttachCapacity];
+::crprobe::replay::WorldLocal<RemainingPendingSpawnAttach[kRemainingPendingSpawnAttachCapacity]> g_remaining_pending_spawn_attaches;
 std::atomic_flag g_remaining_pending_spawn_attach_lock = ATOMIC_FLAG_INIT;
 
 // Android 210: the remove bracket stack. Android opens it in the native
@@ -461,7 +461,7 @@ struct RemainingPendingActionSpawn {
   const void *child_pointer = nullptr;
 };
 
-RemainingPendingActionSpawn g_remaining_pending_action_spawns[kRemainingPendingActionSpawnCapacity];
+::crprobe::replay::WorldLocal<RemainingPendingActionSpawn[kRemainingPendingActionSpawnCapacity]> g_remaining_pending_action_spawns;
 std::atomic_flag g_remaining_pending_action_spawn_lock = ATOMIC_FLAG_INIT;
 
 // The observation capture is this TU's public object vector: pointer
@@ -510,40 +510,40 @@ void remaining_reconcile_lifetimes(const Capture &observation, RemainingLifetime
 // this transition to commit the same epoch. Arm the retained window in that
 // commit, including when the first publisher runs before any observation.
 void remaining_refresh_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  if (g_remaining_ring.identity(generation, state_epoch)) return;
-  if (g_remaining_ring.epoch_lock.test_and_set(std::memory_order_acquire)) {
-    g_remaining_ring.rejected.fetch_add(1, std::memory_order_relaxed);
+  if (observationEvents().remaining_ring.identity(generation, state_epoch)) return;
+  if (observationEvents().remaining_ring.epoch_lock.test_and_set(std::memory_order_acquire)) {
+    observationEvents().remaining_ring.rejected.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  if (!g_remaining_ring.identity(generation, state_epoch)) {
-    g_remaining_ring.resetting.store(true, std::memory_order_release);
-    while (g_remaining_ring.publishers.load(std::memory_order_acquire) != 0) {
+  if (!observationEvents().remaining_ring.identity(generation, state_epoch)) {
+    observationEvents().remaining_ring.resetting.store(true, std::memory_order_release);
+    while (observationEvents().remaining_ring.publishers.load(std::memory_order_acquire) != 0) {
       // Finish publication under the previous owner before resetting its window.
     }
-    g_remaining_ring.active.store(false, std::memory_order_release);
+    observationEvents().remaining_ring.active.store(false, std::memory_order_release);
     remaining_lock(g_remaining_tracked_lifetime_lock);
-    for (RemainingLifetimeEntry &entry : g_remaining_tracked_lifetimes) entry = {};
+    for (RemainingLifetimeEntry &entry : g_remaining_tracked_lifetimes.get()) entry = {};
     remaining_unlock(g_remaining_tracked_lifetime_lock);
     remaining_lock(g_remaining_pending_removal_lock);
-    for (RemainingLifetimeEntry &pending : g_remaining_pending_removals) pending = {};
+    for (RemainingLifetimeEntry &pending : g_remaining_pending_removals.get()) pending = {};
     remaining_unlock(g_remaining_pending_removal_lock);
     remaining_lock(g_remaining_pending_spawn_attach_lock);
-    for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches) pending = {};
+    for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches.get()) pending = {};
     remaining_unlock(g_remaining_pending_spawn_attach_lock);
     remaining_lock(g_remaining_pending_action_spawn_lock);
-    for (RemainingPendingActionSpawn &pending : g_remaining_pending_action_spawns) pending = {};
+    for (RemainingPendingActionSpawn &pending : g_remaining_pending_action_spawns.get()) pending = {};
     remaining_unlock(g_remaining_pending_action_spawn_lock);
-    const std::uint64_t first = g_remaining_ring.next_sequence.load(std::memory_order_acquire);
-    g_remaining_ring.epoch_first.store(first, std::memory_order_release);
-    g_remaining_ring.oldest_retained.store(first, std::memory_order_release);
-    g_remaining_ring.overflow.store(0, std::memory_order_release);
-    g_remaining_ring.rejected.store(0, std::memory_order_release);
-    g_remaining_ring.state_epoch.store(state_epoch, std::memory_order_release);
-    g_remaining_ring.generation.store(generation, std::memory_order_release);
-    g_remaining_ring.active.store(true, std::memory_order_release);
-    g_remaining_ring.resetting.store(false, std::memory_order_release);
+    const std::uint64_t first = observationEvents().remaining_ring.next_sequence.load(std::memory_order_acquire);
+    observationEvents().remaining_ring.epoch_first.store(first, std::memory_order_release);
+    observationEvents().remaining_ring.oldest_retained.store(first, std::memory_order_release);
+    observationEvents().remaining_ring.overflow.store(0, std::memory_order_release);
+    observationEvents().remaining_ring.rejected.store(0, std::memory_order_release);
+    observationEvents().remaining_ring.state_epoch.store(state_epoch, std::memory_order_release);
+    observationEvents().remaining_ring.generation.store(generation, std::memory_order_release);
+    observationEvents().remaining_ring.active.store(true, std::memory_order_release);
+    observationEvents().remaining_ring.resetting.store(false, std::memory_order_release);
   }
-  g_remaining_ring.epoch_lock.clear(std::memory_order_release);
+  observationEvents().remaining_ring.epoch_lock.clear(std::memory_order_release);
 }
 
 // Android 604-614. Refresh, emit the source-line diagnostic with tick and ring identity, then count the rejection.
@@ -557,7 +557,7 @@ void remaining_reject_impl(std::uint64_t generation, std::uint64_t state_epoch, 
   CRPROBE_LOGE("remaining reject line=%d tick=%lld generation=%llu stateEpoch=%llu",
                static_cast<int>(source_line), static_cast<long long>(tick),
                static_cast<unsigned long long>(generation), static_cast<unsigned long long>(state_epoch));
-  g_remaining_ring.rejected.fetch_add(1, std::memory_order_relaxed);
+  observationEvents().remaining_ring.rejected.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Android 521-551 (area-effect tick spawn scope). Rejects an unvalidated /
@@ -632,9 +632,9 @@ bool remaining_object_is_committed(const Capture &capture, const void *object,
 bool remaining_capture_context_still_current(std::uint64_t generation, std::uint64_t state_epoch,
                                              std::int32_t tick) {
   if (tick < 0) return false;
-  if (g_remaining_ring.resetting.load(std::memory_order_acquire)) return false;
-  return g_remaining_ring.identity(generation, state_epoch) &&
-         g_remaining_ring.next_sequence.load(std::memory_order_acquire) > 0;
+  if (observationEvents().remaining_ring.resetting.load(std::memory_order_acquire)) return false;
+  return observationEvents().remaining_ring.identity(generation, state_epoch) &&
+         observationEvents().remaining_ring.next_sequence.load(std::memory_order_acquire) > 0;
 }
 
 // Android 636-645.
@@ -657,7 +657,7 @@ TelemetryRemainingEvent remaining_base_record(const Capture &capture, RemainingR
 // process' first observation, which Android retains (B05/R1).
 std::uint64_t publish_remaining_record(TelemetryRemainingEvent record) {
   remaining_refresh_epoch(record.generation, record.state_epoch);
-  const std::uint64_t sequence = telemetry_ring_publish_record(g_remaining_ring, record.generation, record.state_epoch,
+  const std::uint64_t sequence = telemetry_ring_publish_record(observationEvents().remaining_ring, record.generation, record.state_epoch,
                                                                record);
   return sequence;
 }
@@ -678,7 +678,7 @@ void remaining_track_committed_lifetime(const Capture &capture, const ObjectView
   removal.data_global_id = kRemainingRuntimeGlobalIdUnset;
   (void)remaining_object_data_global_id(object, &removal.data_global_id);
   removal.area_remaining_life_ms = area_remaining_life_ms;
-  if (!remaining_store_lifetime(removal, g_remaining_tracked_lifetimes, g_remaining_tracked_lifetime_lock)) {
+  if (!remaining_store_lifetime(removal, g_remaining_tracked_lifetimes.get(), g_remaining_tracked_lifetime_lock)) {
     remaining_reject_impl(removal.generation, removal.state_epoch, removal.tick, 752);
   }
 }
@@ -763,7 +763,7 @@ bool remaining_runtime_apply_action_spawn_provenance(const Capture &capture, con
   const std::uint64_t state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
   RemainingPendingActionSpawn pending;
   remaining_lock(g_remaining_pending_action_spawn_lock);
-  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns) {
+  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns.get()) {
     if (!candidate.active || candidate.child_pointer != reinterpret_cast<const void *>(object.address) ||
         candidate.generation != generation || candidate.state_epoch != state_epoch) {
       continue;
@@ -996,13 +996,13 @@ bool remaining_runtime_capture_before_remove(const Capture &observation, const T
 void remaining_runtime_note_confirmed_remove(const RemainingRemovalCapture &capture, bool absent_after) {
   if (!capture.validated) return;
   if (!absent_after) {
-    if (!remaining_store_lifetime(capture, g_remaining_pending_removals, g_remaining_pending_removal_lock)) {
+    if (!remaining_store_lifetime(capture, g_remaining_pending_removals.get(), g_remaining_pending_removal_lock)) {
       remaining_reject_impl(capture.generation, capture.state_epoch, capture.tick, 1048);
     }
     return;
   }
-  remaining_clear_lifetime(capture, g_remaining_tracked_lifetimes, g_remaining_tracked_lifetime_lock);
-  remaining_clear_lifetime(capture, g_remaining_pending_removals, g_remaining_pending_removal_lock);
+  remaining_clear_lifetime(capture, g_remaining_tracked_lifetimes.get(), g_remaining_tracked_lifetime_lock);
+  remaining_clear_lifetime(capture, g_remaining_pending_removals.get(), g_remaining_pending_removal_lock);
   // A cached proof is valid only while both native identities remain live in
   // this epoch. Invalidate every predicate involving the removed object
   // before its address or object ID can be reused.
@@ -1157,13 +1157,13 @@ void remaining_reconcile_lifetimes(const RemainingObservationContext &observatio
 
 // Android 1128-1130.
 void remaining_runtime_reconcile_pending_removals(const RemainingObservationContext &observation) {
-  remaining_reconcile_lifetimes(observation, g_remaining_pending_removals,
+  remaining_reconcile_lifetimes(observation, g_remaining_pending_removals.get(),
                                 g_remaining_pending_removal_lock);
 }
 
 // Android 1132-1134.
 void remaining_runtime_reconcile_tracked_lifetimes(const RemainingObservationContext &observation) {
-  remaining_reconcile_lifetimes(observation, g_remaining_tracked_lifetimes,
+  remaining_reconcile_lifetimes(observation, g_remaining_tracked_lifetimes.get(),
                                 g_remaining_tracked_lifetime_lock);
 }
 // Android 1136-1210 (pending SpawnAttach reconcile). A declared source is
@@ -1174,7 +1174,7 @@ void remaining_runtime_reconcile_pending_spawn_attaches(const RemainingObservati
   std::size_t confirmed_count = 0;
   std::size_t rejected_count = 0;
   remaining_lock(g_remaining_pending_spawn_attach_lock);
-  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches) {
+  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches.get()) {
     if (!pending.active) continue;
     if (pending.generation != observation.generation || pending.state_epoch != observation.state_epoch) {
       pending = {};
@@ -1832,7 +1832,7 @@ void remaining_bind_native_phase_observers(bool installed) {
   pending.child_pointer = child;
   remaining_lock(g_remaining_pending_action_spawn_lock);
   RemainingPendingActionSpawn *available = nullptr;
-  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns) {
+  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns.get()) {
     if (candidate.active && candidate.generation == source.generation &&
         candidate.state_epoch == source.state_epoch && candidate.child_pointer == child) {
       available = &candidate;
@@ -2488,7 +2488,7 @@ void mark_remaining_runtime_shared_hooks_bound(bool area_lifecycle, bool tower_a
   pending.child_pointer = object;
   remaining_lock(g_remaining_pending_action_spawn_lock);
   RemainingPendingActionSpawn *available = nullptr;
-  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns) {
+  for (RemainingPendingActionSpawn &candidate : g_remaining_pending_action_spawns.get()) {
     if (candidate.active && candidate.generation == pending.generation &&
         candidate.state_epoch == pending.state_epoch && candidate.child_pointer == object) {
       available = &candidate;
@@ -2736,7 +2736,7 @@ struct RemainingResourceDeltaOutcome {
   }
   remaining_lock(g_remaining_pending_spawn_attach_lock);
   RemainingPendingSpawnAttach *available = nullptr;
-  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches) {
+  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches.get()) {
     if (pending.active && pending.generation == static_cast<std::uint64_t>(capture.generation) &&
         pending.state_epoch == static_cast<std::uint64_t>(capture.state_epoch) &&
         pending.source_pointer == source && pending.child_pointer == nullptr &&
@@ -3167,7 +3167,7 @@ void remaining_track_committed_lifetime_native(const RemainingNativeFrame &frame
   capture.runtime_vtable_offset = runtime_vtable_offset;
   capture.data_global_id = data_global_id;
   capture.area_remaining_life_ms = area_remaining_life_ms;
-  if (!remaining_store_lifetime(capture, g_remaining_tracked_lifetimes, g_remaining_tracked_lifetime_lock)) {
+  if (!remaining_store_lifetime(capture, g_remaining_tracked_lifetimes.get(), g_remaining_tracked_lifetime_lock)) {
     remaining_reject_frame(frame, 752);
   }
 }
@@ -3235,7 +3235,7 @@ void remaining_runtime_note_committed_spawn(void *object_manager, void *object,
   // Android 783-822: a declared SpawnAttach source consumes the committed
   // child inside the bounded two-tick window of the same generation/epoch.
   remaining_lock(g_remaining_pending_spawn_attach_lock);
-  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches) {
+  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches.get()) {
     if (!pending.active || pending.child_pointer != nullptr || pending.generation != frame.generation ||
         pending.state_epoch != frame.state_epoch ||
         pending.child_data_global_id != data_after_global_id || frame.tick < pending.tick ||
@@ -3660,7 +3660,7 @@ bool remaining_spawn_helper_begin_native(const void *source, const void *child_d
   }
   remaining_lock(g_remaining_pending_spawn_attach_lock);
   RemainingPendingSpawnAttach *available = nullptr;
-  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches) {
+  for (RemainingPendingSpawnAttach &pending : g_remaining_pending_spawn_attaches.get()) {
     if (pending.active && pending.generation == frame.generation &&
         pending.state_epoch == frame.state_epoch && pending.source_pointer == source &&
         pending.child_pointer == nullptr && pending.child_data_global_id == child_data_global_id) {

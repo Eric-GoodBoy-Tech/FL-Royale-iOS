@@ -64,3 +64,14 @@ of Supercell. Product names identify compatibility only.
 
 FirstLight CR 不接入 Supercell 官方服务器，不操作官方账号，不隶属于、
 不代表 Supercell，也未获其背书。产品名称仅用于标明兼容性。
+
+Model and data credits
+
+The iOS model package contains ONNX exports of FirstLight CR models,
+including Everlight from the yes-delay branch, and FirstLight CR
+competitive tables. The iOS port adapts inference graphs for device
+execution and replay analysis.
+https://github.com/Jaasssoooonnnnn/FirstLight_CR/tree/yes-delay
+
+Project source licenses do not establish redistribution rights for
+third-party game content, client binaries, or model weights.

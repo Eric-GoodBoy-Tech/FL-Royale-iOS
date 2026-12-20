@@ -37,7 +37,7 @@
 //     closed session usable;
 //   * `run(payloads, lease)` checks the lease against the current policy before
 //     submitting, snapshots the inputs, and waits with the GIL released.  The
-//     AI worker only touches its own C/ORT data.
+//     worker reads pinned immutable buffers without calling Python.
 //
 // The Python-visible contract keeps the existing calls:
 //   _flort.load(model_path, schema_json, binding_json[, ai_id, model_sha256])
@@ -62,6 +62,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <TargetConditionals.h>
+#ifndef FLORT_COREML
+#define FLORT_COREML (TARGET_OS_IOS && !TARGET_OS_MACCATALYST && !TARGET_OS_SIMULATOR)
+#endif
+
 #define FLORT_QUEUED_TASK_LIMIT 4
 
 typedef struct flort_spec {
@@ -79,13 +84,18 @@ typedef enum flort_task_kind {
     FLORT_TASK_RUN = 2,
 } flort_task_kind;
 
+typedef struct flort_input {
+    PyObject *owner;  /* Only the submitting thread touches Python references. */
+    char *data;
+    size_t size;
+} flort_input;
+
 typedef struct flort_task {
     struct flort_task *next;
     flort_task_kind kind;
 
-    /* Run inputs: copied from Python by the submitting thread. */
-    char **in_data;
-    size_t *in_len;
+    /* ORT borrows these bytes read-only through Run and any CPU retry. */
+    flort_input *inputs;
     size_t in_count;
 
     /* Run outputs: copied from ORT by the owning AI worker. */
@@ -114,6 +124,8 @@ typedef struct flort_policy {
     /* Immutable after creation. */
     char *model_path;
     char *model_sha256;   /* declared model identity; NULL when not declared */
+    char *schema_json;
+    char *binding_json;
     flort_spec *inputs;
     size_t input_count;
     flort_spec *outputs;
@@ -123,8 +135,12 @@ typedef struct flort_policy {
 
     /* Owned and touched only by the AI worker. */
     OrtSession *session;
+    OrtSession *front, *spatial, *attention;
+    unsigned char tail_input[92];
     OrtSessionOptions *options;
     int loaded;
+    int coreml;
+    int compact_uids;
 } flort_policy;
 
 typedef struct flort_lease {
@@ -324,6 +340,10 @@ static void flort_specs_free(flort_spec *specs, size_t count) {
 }
 
 static void flort_policy_free_ort(flort_policy *policy) {
+    if (policy->front) g_api->ReleaseSession(policy->front);
+    if (policy->spatial) g_api->ReleaseSession(policy->spatial);
+    if (policy->attention) g_api->ReleaseSession(policy->attention);
+    policy->front = policy->spatial = policy->attention = NULL;
     if (policy->session) {
         g_api->ReleaseSession(policy->session);
         policy->session = NULL;
@@ -333,6 +353,7 @@ static void flort_policy_free_ort(flort_policy *policy) {
         policy->options = NULL;
     }
     policy->loaded = 0;
+    policy->coreml = 0;
 }
 
 static void flort_policy_retain(flort_policy *policy) {
@@ -349,6 +370,8 @@ static void flort_policy_release(flort_policy *policy) {
         free(policy->output_onnx_names);
         free(policy->model_path);
         free(policy->model_sha256);
+        free(policy->schema_json);
+        free(policy->binding_json);
         pthread_mutex_destroy(&policy->lock);
         pthread_cond_destroy(&policy->work);
         free(policy);
@@ -380,13 +403,10 @@ static void flort_task_destroy(flort_task *task) {
 }
 
 static void flort_task_release_inputs(flort_task *task) {
-    if (task->in_data) {
-        for (size_t i = 0; i < task->in_count; i++) free(task->in_data[i]);
-        free(task->in_data);
-        task->in_data = NULL;
-    }
-    free(task->in_len);
-    task->in_len = NULL;
+    /* Called with the GIL on rejection or after the worker released every feed. */
+    for (size_t i = 0; i < task->in_count; i++) Py_DECREF(task->inputs[i].owner);
+    free(task->inputs);
+    task->inputs = NULL;
     task->in_count = 0;
 }
 
@@ -621,6 +641,7 @@ static int flort_read_specs(NSDictionary *schema, NSDictionary *binding,
 static int flort_check_node(flort_policy *policy, int input, size_t index,
                             char *error, size_t error_len) {
     flort_spec *spec = input ? &policy->inputs[index] : &policy->outputs[index];
+    OrtSession *graph = input && policy->front ? policy->front : policy->session;
     OrtAllocator *allocator = NULL;
     OrtTypeInfo *type_info = NULL;
     size_t graph_count = 0;
@@ -633,16 +654,16 @@ static int flort_check_node(flort_policy *policy, int input, size_t index,
         flort_format_status("ORT allocator lookup failed", status, error, error_len);
         return 0;
     }
-    status = input ? g_api->SessionGetInputCount(policy->session, &graph_count)
-                   : g_api->SessionGetOutputCount(policy->session, &graph_count);
+    status = input ? g_api->SessionGetInputCount(graph, &graph_count)
+                   : g_api->SessionGetOutputCount(graph, &graph_count);
     if (status) {
         flort_format_status("ORT session node lookup failed", status, error, error_len);
         return 0;
     }
     for (size_t i = 0; i < graph_count; i++) {
         char *name = NULL;
-        status = input ? g_api->SessionGetInputName(policy->session, i, allocator, &name)
-                       : g_api->SessionGetOutputName(policy->session, i, allocator, &name);
+        status = input ? g_api->SessionGetInputName(graph, i, allocator, &name)
+                       : g_api->SessionGetOutputName(graph, i, allocator, &name);
         if (status) {
             flort_format_status("ORT session node lookup failed", status, error, error_len);
             if (name != NULL) (void)g_api->AllocatorFree(allocator, name);
@@ -661,8 +682,8 @@ static int flort_check_node(flort_policy *policy, int input, size_t index,
         return 0;
     }
 
-    status = input ? g_api->SessionGetInputTypeInfo(policy->session, graph_index, &type_info)
-                   : g_api->SessionGetOutputTypeInfo(policy->session, graph_index, &type_info);
+    status = input ? g_api->SessionGetInputTypeInfo(graph, graph_index, &type_info)
+                   : g_api->SessionGetOutputTypeInfo(graph, graph_index, &type_info);
     if (status) {
         flort_format_status("ORT session type lookup failed", status, error, error_len);
         goto done;
@@ -707,25 +728,33 @@ done:
     return ok;
 }
 
-static int flort_policy_load(flort_policy *policy, char *error, size_t error_len) {
-    if (policy->loaded) return 1;
-    if (g_env == NULL) {
-        snprintf(error, error_len, "ORT env create failed: no environment");
-        return 0;
-    }
+// In this exact graph inputs_67 feeds only two Gather paths to select_scatter_46.
+// Core ML narrows integers to int32, while a candidate UID may use 63 bits.
+// Transport row numbers instead. A CPU retry still sees the original task.
+enum { UID_INPUT = 67, UID_OUTPUT = 3, UID_ROWS = 6, UID_STEPS = 2 };
 
-    /* The declared identity must match the model bytes before the session is
-     * created (OnDeviceOrtPolicy.ensureLoaded -> installVerifiedModel).
-     * Nothing is allocated yet, so a mismatch needs no cleanup here. */
-    if (policy->model_sha256 != NULL) {
-        char actual[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-        if (!flort_file_sha256(policy->model_path, actual, error, error_len)) return 0;
-        if (strcmp(actual, policy->model_sha256) != 0) {
-            snprintf(error, error_len, "Bundled model SHA-256 mismatch: %s", actual);
-            return 0;
-        }
-    }
+static int flort_can_compact_uids(const flort_policy *policy) {
+    if (!policy->model_sha256 || strcmp(policy->model_sha256,
+            "3fb45b44fd576e0f6efa00f91a7a4d34d7e2fb9de819fb7fea1f9a0338c71850") ||
+        policy->input_count <= UID_INPUT || policy->output_count <= UID_OUTPUT) return 0;
+    const flort_spec *in = &policy->inputs[UID_INPUT], *out = &policy->outputs[UID_OUTPUT];
+    return !strcmp(in->onnx_name, "inputs_67") && in->bytes == UID_ROWS * sizeof(int64_t) &&
+           !strcmp(out->onnx_name, "select_scatter_46");
+}
 
+static int flort_restore_uids(int64_t *result, const char *original) {
+    for (size_t i = 0; i < UID_STEPS; i++) {
+        int64_t row = result[i];
+        if (row == -1) continue;  // unused action slot
+        if (row < 1 || row > UID_ROWS) return 0;
+        memcpy(&result[i], original + (row - 1) * sizeof(int64_t), sizeof(int64_t));
+    }
+    return 1;
+}
+
+#include "flort_spatial.inc"
+
+static int flort_open_session(flort_policy *policy, int coreml, char *error, size_t error_len) {
     OrtStatus *status = g_api->CreateSessionOptions(&policy->options);
     if (status) {
         flort_format_status("ORT session options create failed", status, error, error_len);
@@ -739,7 +768,26 @@ static int flort_policy_load(flort_policy *policy, char *error, size_t error_len
         return 0;
     }
 
-    status = g_api->CreateSession(g_env, policy->model_path, policy->options, &policy->session);
+    // A joint request needs the ten-output tail even on CPU retry. The
+    // original full policy graph by itself only has eight outputs.
+    const int offset = spatial_offset(policy);
+    if (offset >= 0 && (coreml || (offset == 0 && policy->output_count == 10))) {
+        if (!spatial_open(policy, offset, coreml, error, error_len)) {
+            flort_policy_free_ort(policy);
+            return 0;
+        }
+    } else if (coreml) {
+        const char *keys[] = {"MLComputeUnits", "ModelFormat"};
+        const char *values[] = {"CPUAndGPU", "NeuralNetwork"};
+        status = g_api->SessionOptionsAppendExecutionProvider(
+            policy->options, "CoreML", keys, values, 2);
+        if (status) {
+            flort_format_status("CoreML registration failed", status, error, error_len);
+            flort_policy_free_ort(policy);
+            return 0;
+        }
+    }
+    if (!policy->front) status = g_api->CreateSession(g_env, policy->model_path, policy->options, &policy->session);
     if (status || policy->session == NULL) {
         if (status) flort_format_status("ORT session create failed", status, error, error_len);
         else snprintf(error, error_len, "ORT session create failed");
@@ -748,7 +796,7 @@ static int flort_policy_load(flort_policy *policy, char *error, size_t error_len
     }
 
     size_t input_count = 0, output_count = 0;
-    status = g_api->SessionGetInputCount(policy->session, &input_count);
+    status = g_api->SessionGetInputCount(policy->front ? policy->front : policy->session, &input_count);
     if (!status) status = g_api->SessionGetOutputCount(policy->session, &output_count);
     if (status) {
         flort_format_status("ORT session shape read failed", status, error, error_len);
@@ -774,12 +822,45 @@ static int flort_policy_load(flort_policy *policy, char *error, size_t error_len
         }
     }
 
+    policy->compact_uids = coreml && !policy->front && flort_can_compact_uids(policy);
+    policy->coreml = coreml;
     policy->loaded = 1;
     return 1;
 }
 
+static int flort_policy_load(flort_policy *policy, int try_coreml, char *error, size_t error_len) {
+    if (policy->loaded) return 1;
+    if (g_env == NULL) {
+        snprintf(error, error_len, "ORT env create failed: no environment");
+        return 0;
+    }
+
+    /* The declared identity must match the model bytes before the session is
+     * created (OnDeviceOrtPolicy.ensureLoaded -> installVerifiedModel).
+     * Nothing is allocated yet, so a mismatch needs no cleanup here. */
+    if (policy->model_sha256 != NULL) {
+        char actual[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+        if (!flort_file_sha256(policy->model_path, actual, error, error_len)) return 0;
+        if (strcmp(actual, policy->model_sha256) != 0) {
+            snprintf(error, error_len, "Bundled model SHA-256 mismatch: %s", actual);
+            return 0;
+        }
+    }
+
+    if (try_coreml) {
+        char reason[512] = {0};
+        if (flort_open_session(policy, 1, reason, sizeof(reason))) {
+            NSLog(@"[flort] CoreML CPUAndGPU enabled for %s (%s)", policy->model_path,
+                  policy->front ? "spatial MLProgram" : "NeuralNetwork");
+            return 1;
+        }
+        NSLog(@"[flort] CoreML setup failed, retrying on CPU: %s", reason);
+    }
+    return flort_open_session(policy, 0, error, error_len);
+}
+
 static void flort_execute_preload(flort_policy *policy, flort_task *task) {
-    flort_policy_load(policy, task->error, sizeof(task->error));
+    flort_policy_load(policy, FLORT_COREML, task->error, sizeof(task->error));
 }
 
 static void flort_execute_run(flort_policy *policy, flort_task *task) {
@@ -801,6 +882,7 @@ static void flort_execute_run(flort_policy *policy, flort_task *task) {
         return;
     }
 
+    int64_t rows[UID_ROWS] = {1, 2, 3, 4, 5, 6};
     const OrtValue **feeds = calloc(policy->input_count ? policy->input_count : 1,
                                     sizeof(OrtValue *));
     if (feeds == NULL) {
@@ -810,13 +892,15 @@ static void flort_execute_run(flort_policy *policy, flort_task *task) {
     }
     for (size_t i = 0; i < policy->input_count; i++) {
         flort_spec *spec = &policy->inputs[i];
-        if (task->in_len[i] != spec->bytes) {
+        if (task->inputs[i].size != spec->bytes) {
             snprintf(task->error, sizeof(task->error),
                      "Bad tensor bytes at %zu (%s)", i, spec->schema_name);
             goto cleanup_inputs;
         }
         OrtValue *value = NULL;
-        status = g_api->CreateTensorWithDataAsOrtValue(meminfo, task->in_data[i], task->in_len[i],
+        void *data = task->inputs[i].data;
+        if (policy->compact_uids && i == UID_INPUT) data = rows;
+        status = g_api->CreateTensorWithDataAsOrtValue(meminfo, data, task->inputs[i].size,
                                                        spec->dims, spec->ndims, spec->type, &value);
         if (status || value == NULL) {
             if (status) {
@@ -836,11 +920,12 @@ static void flort_execute_run(flort_policy *policy, flort_task *task) {
         snprintf(task->error, sizeof(task->error), "policy output allocation failed");
         goto cleanup_inputs;
     }
-    status = g_api->Run(policy->session, NULL,
-                        (const char *const *)policy->input_onnx_names,
-                        feeds, policy->input_count,
-                        (const char *const *)policy->output_onnx_names,
-                        policy->output_count, outs);
+    if (policy->front) {
+        status = spatial_run(policy, feeds, outs);
+    } else {
+        status = g_api->Run(policy->session, NULL, policy->input_onnx_names, feeds,
+                            policy->input_count, policy->output_onnx_names, policy->output_count, outs);
+    }
     for (size_t i = 0; i < policy->input_count; i++) {
         if (feeds[i]) g_api->ReleaseValue((OrtValue *)feeds[i]);
     }
@@ -853,6 +938,16 @@ static void flort_execute_run(flort_policy *policy, flort_task *task) {
             if (outs[i]) g_api->ReleaseValue(outs[i]);
         }
         free(outs);
+        // Retry only after releasing all partial results. This worker owns the
+        // session exclusively and the original task still owns its input bytes.
+        if (policy->coreml) {
+            NSLog(@"[flort] CoreML run failed, switching to CPU: %s", g_api->GetErrorMessage(status));
+            g_api->ReleaseStatus(status);
+            flort_policy_free_ort(policy);
+            if (flort_policy_load(policy, 0, task->error, sizeof(task->error)))
+                flort_execute_run(policy, task);
+            return;
+        }
         flort_format_status("ORT run failed", status, task->error, sizeof(task->error));
         return;
     }
@@ -950,6 +1045,12 @@ static void flort_execute_run(flort_policy *policy, flort_task *task) {
         g_api->ReleaseValue(outs[i]);
         outs[i] = NULL;
     }
+    if (policy->compact_uids &&
+        (task->out_len[UID_OUTPUT] != UID_STEPS * sizeof(int64_t) ||
+         !flort_restore_uids((int64_t *)task->out_data[UID_OUTPUT], task->inputs[UID_INPUT].data))) {
+        snprintf(task->error, sizeof(task->error), "Invalid Everlight candidate row");
+        goto cleanup_outputs;
+    }
     free(outs);
     return;
 
@@ -986,8 +1087,10 @@ static void *flort_worker_main(void *argument) {
         policy->queued--;
         pthread_mutex_unlock(&policy->lock);
 
-        if (task->kind == FLORT_TASK_PRELOAD) flort_execute_preload(policy, task);
-        else flort_execute_run(policy, task);
+        @autoreleasepool {
+            if (task->kind == FLORT_TASK_PRELOAD) flort_execute_preload(policy, task);
+            else flort_execute_run(policy, task);
+        }
 
         pthread_mutex_lock(&task->lock);
         task->done = 1;
@@ -1002,6 +1105,7 @@ static void *flort_worker_main(void *argument) {
 }
 
 static flort_policy *flort_policy_create(const char *model_path, const char *model_sha256,
+                                         const char *schema_json, const char *binding_json,
                                          flort_spec *inputs, size_t input_count,
                                          flort_spec *outputs, size_t output_count,
                                          char *error, size_t error_len) {
@@ -1012,13 +1116,18 @@ static flort_policy *flort_policy_create(const char *model_path, const char *mod
     }
     policy->model_path = strdup(model_path);
     if (model_sha256 != NULL) policy->model_sha256 = strdup(model_sha256);
+    policy->schema_json = strdup(schema_json);
+    policy->binding_json = strdup(binding_json);
     policy->input_onnx_names = calloc(input_count ? input_count : 1, sizeof(char *));
     policy->output_onnx_names = calloc(output_count ? output_count : 1, sizeof(char *));
     if (policy->model_path == NULL || (model_sha256 != NULL && policy->model_sha256 == NULL) ||
+        policy->schema_json == NULL || policy->binding_json == NULL ||
         policy->input_onnx_names == NULL || policy->output_onnx_names == NULL) {
         snprintf(error, error_len, "policy allocation failed");
         free(policy->model_path);
         free(policy->model_sha256);
+        free(policy->schema_json);
+        free(policy->binding_json);
         free(policy->input_onnx_names);
         free(policy->output_onnx_names);
         free(policy);
@@ -1042,6 +1151,8 @@ static flort_policy *flort_policy_create(const char *model_path, const char *mod
         free(policy->output_onnx_names);
         free(policy->model_path);
         free(policy->model_sha256);
+        free(policy->schema_json);
+        free(policy->binding_json);
         free(policy);
         return NULL;
     }
@@ -1121,6 +1232,21 @@ error:
     return NULL;
 }
 
+/* The same acquired owner supplies the tensor ABI and the ORT session. */
+static PyObject *flort_lease_abi(PyObject *self, PyObject *object) {
+    (void)self;
+    if (!PyObject_TypeCheck(object, &flort_lease_type)) {
+        PyErr_SetString(PyExc_TypeError, "lease_abi expects a lease from acquire()");
+        return NULL;
+    }
+    flort_lease *lease = (flort_lease *)object;
+    if (lease->policy == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "policy ABI unavailable");
+        return NULL;
+    }
+    return Py_BuildValue("(sss)", lease->policy->schema_json, lease->policy->binding_json, lease->ai_id);
+}
+
 static PyObject *flort_is_current(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *object = NULL;
@@ -1138,7 +1264,7 @@ static PyObject *flort_is_current(PyObject *self, PyObject *args) {
     return PyBool_FromLong(current);
 }
 
-/* Copy the Python payloads into a stable snapshot before enqueueing. */
+/* Pin each immutable item independently. The caller may mutate the list while waiting. */
 static int flort_snapshot_payloads(flort_policy *policy, PyObject *payloads,
                                    flort_task *task, char *error, size_t error_len) {
     if (!PyList_Check(payloads)) {
@@ -1150,14 +1276,11 @@ static int flort_snapshot_payloads(flort_policy *policy, PyObject *payloads,
         snprintf(error, error_len, "Expected %zu ordered policy tensors", policy->input_count);
         return 0;
     }
-    task->in_data = calloc((size_t)count ? (size_t)count : 1, sizeof(char *));
-    task->in_len = calloc((size_t)count ? (size_t)count : 1, sizeof(size_t));
-    if (task->in_data == NULL || task->in_len == NULL) {
+    task->inputs = calloc(count ? (size_t)count : 1, sizeof(*task->inputs));
+    if (!task->inputs) {
         snprintf(error, error_len, "policy input allocation failed");
-        flort_task_release_inputs(task);
         return 0;
     }
-    task->in_count = (size_t)count;
     for (Py_ssize_t i = 0; i < count; i++) {
         PyObject *item = PyList_GET_ITEM(payloads, i);
         if (!PyBytes_Check(item)) {
@@ -1165,25 +1288,61 @@ static int flort_snapshot_payloads(flort_policy *policy, PyObject *payloads,
             flort_task_release_inputs(task);
             return 0;
         }
-        char *buffer = NULL;
-        Py_ssize_t length = 0;
-        if (PyBytes_AsStringAndSize(item, &buffer, &length) < 0) {
-            PyErr_Clear();
-            snprintf(error, error_len, "policy tensor %zd is not readable", i);
-            flort_task_release_inputs(task);
-            return 0;
-        }
-        size_t size = (size_t)length;
-        task->in_data[i] = malloc(size ? size : 1);
-        if (task->in_data[i] == NULL) {
-            snprintf(error, error_len, "policy input allocation failed");
-            flort_task_release_inputs(task);
-            return 0;
-        }
-        memcpy(task->in_data[i], buffer, size);
-        task->in_len[i] = size;
+        task->inputs[i] = (flort_input){
+            .owner = Py_NewRef(item),
+            .data = PyBytes_AS_STRING(item),
+            .size = (size_t)PyBytes_GET_SIZE(item),
+        };
+        task->in_count++;
     }
     return 1;
+}
+
+/* Consumes one retained reference on every return path. */
+static PyObject *flort_execute(flort_policy *policy, PyObject *payloads) {
+    flort_task task;
+    flort_task_init(&task, FLORT_TASK_RUN);
+    char error[256];
+    if (!flort_snapshot_payloads(policy, payloads, &task, error, sizeof(error))) {
+        flort_task_destroy(&task);
+        flort_policy_release(policy);
+        PyErr_SetString(PyExc_RuntimeError, error);
+        return NULL;
+    }
+    if (flort_policy_enqueue(policy, &task, error, sizeof(error)) != 0) {
+        flort_task_release_inputs(&task);
+        flort_task_destroy(&task);
+        flort_policy_release(policy);
+        PyErr_SetString(PyExc_RuntimeError, error);
+        return NULL;
+    }
+
+    flort_wait_task(&task);
+
+    PyObject *result = NULL;
+    if (task.error[0] != '\0') {
+        PyErr_SetString(PyExc_RuntimeError, task.error);
+    } else {
+        result = PyList_New((Py_ssize_t)task.out_count);
+        if (result != NULL) {
+            for (size_t i = 0; i < task.out_count; i++) {
+                PyObject *blob = PyBytes_FromStringAndSize(task.out_data[i],
+                                                           (Py_ssize_t)task.out_len[i]);
+                if (blob == NULL) {
+                    Py_DECREF(result);
+                    result = NULL;
+                    break;
+                }
+                PyList_SET_ITEM(result, (Py_ssize_t)i, blob);
+            }
+        }
+    }
+
+    flort_task_release_inputs(&task);
+    flort_task_release_outputs(&task);
+    flort_task_destroy(&task);
+    flort_policy_release(policy);
+    return result;
 }
 
 static PyObject *flort_run(PyObject *self, PyObject *args) {
@@ -1231,49 +1390,97 @@ static PyObject *flort_run(PyObject *self, PyObject *args) {
         }
     }
 
-    flort_task task;
-    flort_task_init(&task, FLORT_TASK_RUN);
-    char error[256];
-    if (!flort_snapshot_payloads(policy, payloads, &task, error, sizeof(error))) {
-        flort_task_destroy(&task);
-        flort_policy_release(policy);
-        PyErr_SetString(PyExc_RuntimeError, error);
-        return NULL;
-    }
-    if (flort_policy_enqueue(policy, &task, error, sizeof(error)) != 0) {
-        flort_task_release_inputs(&task);
-        flort_task_destroy(&task);
-        flort_policy_release(policy);
-        PyErr_SetString(PyExc_RuntimeError, error);
-        return NULL;
-    }
+    return flort_execute(policy, payloads);
+}
 
-    flort_wait_task(&task);
+static flort_policy *flort_prepare(const char *model_path, const char *model_sha256,
+                                   const char *schema_json, const char *binding_json,
+                                   char *error, size_t error_len) {
+    flort_policy *candidate = NULL;
+    int ok = 0;
 
-    PyObject *result = NULL;
-    if (task.error[0] != '\0') {
-        PyErr_SetString(PyExc_RuntimeError, task.error);
-    } else {
-        result = PyList_New((Py_ssize_t)task.out_count);
-        if (result != NULL) {
-            for (size_t i = 0; i < task.out_count; i++) {
-                PyObject *blob = PyBytes_FromStringAndSize(task.out_data[i],
-                                                           (Py_ssize_t)task.out_len[i]);
-                if (blob == NULL) {
-                    Py_DECREF(result);
-                    result = NULL;
-                    break;
+    @autoreleasepool {
+        NSError *json_error = nil;
+        NSDictionary *schema = [NSJSONSerialization
+            JSONObjectWithData:[NSData dataWithBytes:schema_json length:strlen(schema_json)]
+                       options:0 error:&json_error];
+        NSDictionary *binding = [NSJSONSerialization
+            JSONObjectWithData:[NSData dataWithBytes:binding_json length:strlen(binding_json)]
+                       options:0 error:&json_error];
+        if (![schema isKindOfClass:[NSDictionary class]] ||
+            ![binding isKindOfClass:[NSDictionary class]]) {
+            snprintf(error, error_len, "failed to parse schema/binding JSON");
+        } else {
+            flort_spec *inputs = NULL, *outputs = NULL;
+            size_t input_count = 0, output_count = 0;
+            if (flort_read_specs(schema, binding, &inputs, &input_count,
+                                 &outputs, &output_count, error, error_len)) {
+                candidate = flort_policy_create(model_path, model_sha256, schema_json, binding_json,
+                                                inputs, input_count, outputs, output_count,
+                                                error, error_len);
+                if (candidate == NULL) {
+                    flort_specs_free(inputs, input_count);
+                    flort_specs_free(outputs, output_count);
                 }
-                PyList_SET_ITEM(result, (Py_ssize_t)i, blob);
             }
         }
     }
 
-    flort_task_release_inputs(&task);
-    flort_task_release_outputs(&task);
-    flort_task_destroy(&task);
+    if (candidate != NULL) {
+        flort_task task;
+        flort_task_init(&task, FLORT_TASK_PRELOAD);
+        if (flort_policy_enqueue(candidate, &task, error, error_len) != 0) {
+            flort_task_destroy(&task);
+        } else {
+            flort_wait_task(&task);
+            flort_task_destroy(&task);
+            if (task.error[0] != '\0') snprintf(error, error_len, "%s", task.error);
+            else ok = 1;
+        }
+    }
+
+    if (!ok && candidate) {
+        flort_policy_close(candidate);
+        flort_policy_release(candidate);
+        return NULL;
+    }
+    return candidate;
+}
+
+/* Analysis has a private worker. It never changes the selected AI or its leases. */
+static void flort_close_analysis(PyObject *capsule) {
+    flort_policy *policy = PyCapsule_GetPointer(capsule, "_flort.analysis");
+    flort_policy_close(policy);
     flort_policy_release(policy);
-    return result;
+}
+
+static PyObject *flort_analyze(PyObject *capsule, PyObject *payloads) {
+    flort_policy *policy = PyCapsule_GetPointer(capsule, "_flort.analysis");
+    if (!policy) return NULL;
+    flort_policy_retain(policy);
+    return flort_execute(policy, payloads);
+}
+
+static PyObject *flort_open_analysis(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *path, *schema, *binding, *digest;
+    if (!PyArg_ParseTuple(args, "ssss", &path, &schema, &binding, &digest)) return NULL;
+    char error[512] = {0};
+    flort_policy *policy = flort_prepare(path, digest, schema, binding, error, sizeof(error));
+    if (!policy) {
+        PyErr_SetString(PyExc_RuntimeError, error);
+        return NULL;
+    }
+    PyObject *capsule = PyCapsule_New(policy, "_flort.analysis", flort_close_analysis);
+    if (!capsule) {
+        flort_policy_close(policy);
+        flort_policy_release(policy);
+        return NULL;
+    }
+    static PyMethodDef method = {"analyze", flort_analyze, METH_O, NULL};
+    PyObject *call = PyCFunction_New(&method, capsule);
+    Py_DECREF(capsule);
+    return call;
 }
 
 static PyObject *flort_load(PyObject *self, PyObject *args) {
@@ -1373,50 +1580,10 @@ static PyObject *flort_load(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    char error[512];
-    error[0] = '\0';
-    flort_policy *candidate = NULL;
-    int ok = 0;
-
-    @autoreleasepool {
-        NSError *json_error = nil;
-        NSDictionary *schema = [NSJSONSerialization
-            JSONObjectWithData:[NSData dataWithBytes:schema_json length:strlen(schema_json)]
-                       options:0 error:&json_error];
-        NSDictionary *binding = [NSJSONSerialization
-            JSONObjectWithData:[NSData dataWithBytes:binding_json length:strlen(binding_json)]
-                       options:0 error:&json_error];
-        if (![schema isKindOfClass:[NSDictionary class]] ||
-            ![binding isKindOfClass:[NSDictionary class]]) {
-            snprintf(error, sizeof(error), "failed to parse schema/binding JSON");
-        } else {
-            flort_spec *inputs = NULL, *outputs = NULL;
-            size_t input_count = 0, output_count = 0;
-            if (flort_read_specs(schema, binding, &inputs, &input_count,
-                                 &outputs, &output_count, error, sizeof(error))) {
-                candidate = flort_policy_create(model_path, model_sha256, inputs, input_count,
-                                                outputs, output_count, error, sizeof(error));
-                if (candidate == NULL) {
-                    flort_specs_free(inputs, input_count);
-                    flort_specs_free(outputs, output_count);
-                }
-            }
-        }
-    }
-
-    if (candidate != NULL) {
-        flort_task task;
-        flort_task_init(&task, FLORT_TASK_PRELOAD);
-        if (flort_policy_enqueue(candidate, &task, error, sizeof(error)) != 0) {
-            flort_task_destroy(&task);
-        } else {
-            flort_wait_task(&task);
-            flort_task_destroy(&task);
-            if (task.error[0] != '\0') snprintf(error, sizeof(error), "%s", task.error);
-            else ok = 1;
-        }
-    }
-
+    char error[512] = {0};
+    flort_policy *candidate = flort_prepare(model_path, model_sha256, schema_json, binding_json,
+                                            error, sizeof(error));
+    int ok = candidate != NULL;
     flort_policy *previous = NULL;
     if (ok) {
         pthread_mutex_lock(&g_state_lock);
@@ -1459,11 +1626,13 @@ static PyObject *flort_load(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef flort_methods[] = {
+    {"open_analysis", flort_open_analysis, METH_VARARGS, "Open a private inference session."},
     {"load", flort_load, METH_VARARGS,
      "load(model_path, schema_json, binding_json[, ai_id, model_sha256]) -> None"},
     {"run", flort_run, METH_VARARGS, "run(list_of_bytes[, lease]) -> list_of_bytes"},
     {"acquire", flort_acquire, METH_NOARGS, "acquire() -> policy lease"},
     {"is_current", flort_is_current, METH_VARARGS, "is_current(lease) -> bool"},
+    {"lease_abi", flort_lease_abi, METH_O, "lease_abi(lease) -> (schema_json, binding_json, ai_id)"},
     {"lease_info", flort_lease_info, METH_VARARGS,
      "lease_info(lease) -> {ai_id, model_sha256, generation}"},
     {NULL, NULL, 0, NULL}

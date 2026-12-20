@@ -1,6 +1,7 @@
 // Includes code adapted from FL Royale and FirstLight CR (Apache-2.0).
 // Modified for the FL Royale iOS port.
 
+#include "probe_review_scope.h"
 #include "probe_mode1_frame_reader.h"
 #include "probe_buff_shield_reader.h"
 #include "probe_combat_eta.h"
@@ -181,27 +182,39 @@ struct CombatCaptureContext {
   std::int32_t tick = -1;
 };
 
-CombatRingSlot g_combat_event_ring[kCombatEventRingCapacity];
-CombatCausalMarker g_combat_death_markers[kCombatCausalMarkerCapacity];
-CombatCausalMarker g_combat_terminal_markers[kCombatCausalMarkerCapacity];
-std::atomic<std::uint64_t> g_combat_next_sequence{1};
-std::atomic<std::uint64_t> g_combat_next_deployment_sequence{1};
-std::atomic<std::uint64_t> g_combat_epoch_first_sequence{1};
-std::atomic<std::uint64_t> g_combat_overflow_count{0};
-std::atomic<std::uint64_t> g_combat_rejected_capture_count{0};
-std::mutex g_combat_epoch_mutex;
-std::atomic<void *> g_combat_game_manager{nullptr};
-std::atomic<void *> g_combat_object_manager{nullptr};
-std::atomic<std::uint64_t> g_combat_generation{0};
-std::atomic<std::uint64_t> g_combat_state_epoch{0};
-std::atomic<bool> g_combat_epoch_active{false};
 std::atomic<bool> g_combat_hooks_attested{false};
 std::atomic<bool> g_combat_hooks_installed{false};
 std::atomic<bool> g_combat_hooks_enabled{false};
-thread_local CombatDeploymentContext g_combat_active_deployment;
-thread_local CombatDeploymentContext g_combat_pending_deployments[kPlayerCount];
-std::mutex g_combat_queued_mirror_mutex;
-cr_combat_deployment::QueuedMirrorProofStore g_combat_queued_mirror_proofs;
+struct CombatEvents {
+  CombatRingSlot event_ring[kCombatEventRingCapacity];
+  CombatCausalMarker death_markers[kCombatCausalMarkerCapacity];
+  CombatCausalMarker terminal_markers[kCombatCausalMarkerCapacity];
+  std::atomic<std::uint64_t> next_sequence{1};
+  std::atomic<std::uint64_t> next_deployment_sequence{1};
+  std::atomic<std::uint64_t> epoch_first_sequence{1};
+  std::atomic<std::uint64_t> overflow_count{0};
+  std::atomic<std::uint64_t> rejected_capture_count{0};
+  std::mutex epoch_mutex;
+  std::atomic<void *> game_manager{nullptr};
+  std::atomic<void *> object_manager{nullptr};
+  std::atomic<std::uint64_t> generation{0};
+  std::atomic<std::uint64_t> state_epoch{0};
+  std::atomic<bool> epoch_active{false};
+  std::mutex queued_mirror_mutex;
+  cr_combat_deployment::QueuedMirrorProofStore queued_mirror_proofs;
+};
+CombatEvents &combatEvents() {
+  static ::crprobe::replay::WorldLocal<CombatEvents> worlds;
+  return worlds.get();
+}
+struct CombatEventsThread {
+  CombatDeploymentContext active_deployment;
+  CombatDeploymentContext pending_deployments[kPlayerCount];
+};
+CombatEventsThread &combatEventsThread() {
+  static thread_local ::crprobe::replay::WorldLocal<CombatEventsThread> worlds;
+  return worlds.get();
+}
 using Damage=std::int32_t(*)(void*,std::int32_t,std::int32_t,std::int32_t,void*,std::int32_t,void*,void*,bool,std::int32_t*,bool,bool);
 static Damage g_original_combat_damage=nullptr;
 static std::uint64_t image_base=0;static std::uint64_t combat_image_extent();
@@ -219,16 +232,16 @@ static bool read_combat_object_vector(void* manager,void*** data,std::int32_t* c
 static bool current_combat_capture_context(CombatCaptureContext* out){
  if(!out)return false;
  ++callback_count;
- if(!g_combat_hooks_enabled.load(std::memory_order_acquire)||!g_combat_epoch_active.load(std::memory_order_acquire))return false;
+ if(!::crprobe::replay::combat_gate(g_combat_hooks_enabled.load(std::memory_order_acquire))||!combatEvents().epoch_active.load(std::memory_order_acquire))return false;
  for(int attempt=0;attempt<2;++attempt){
-  const std::uint64_t epoch_before=g_combat_state_epoch.load(std::memory_order_acquire);
+  const std::uint64_t epoch_before=combatEvents().state_epoch.load(std::memory_order_acquire);
   CombatCaptureContext value;
-  value.game_manager=g_combat_game_manager.load(std::memory_order_acquire);
-  value.object_manager=g_combat_object_manager.load(std::memory_order_acquire);
-  value.generation=g_combat_generation.load(std::memory_order_acquire);
+  value.game_manager=combatEvents().game_manager.load(std::memory_order_acquire);
+  value.object_manager=combatEvents().object_manager.load(std::memory_order_acquire);
+  value.generation=combatEvents().generation.load(std::memory_order_acquire);
   value.state_epoch=epoch_before;
   if(value.object_manager==nullptr&&value.game_manager!=nullptr)value.object_manager=combat_object_manager_from_game_manager(value.game_manager);
-  const std::uint64_t epoch_after=g_combat_state_epoch.load(std::memory_order_acquire);
+  const std::uint64_t epoch_after=combatEvents().state_epoch.load(std::memory_order_acquire);
   if(epoch_before!=epoch_after||value.game_manager==nullptr||value.generation==0||value.state_epoch==0)continue;
   std::uint64_t tick=0;const char* reason="";
   if(!read_field(reinterpret_cast<std::uint64_t>(value.game_manager),"kManagerTickFieldOffset",4,&tick,&reason))continue;
@@ -434,12 +447,12 @@ std::uint64_t publish_combat_record(CombatRawRecord record) {
         static_cast<long long>(probe_process_monotonic_now_ns()));
   }
 #endif
-  const std::uint64_t sequence = g_combat_next_sequence.fetch_add(1, std::memory_order_acq_rel);
+  const std::uint64_t sequence = combatEvents().next_sequence.fetch_add(1, std::memory_order_acq_rel);
   record.sequence = sequence;
-  CombatRingSlot &slot = g_combat_event_ring[(sequence - 1) % kCombatEventRingCapacity];
+  CombatRingSlot &slot = combatEvents().event_ring[(sequence - 1) % kCombatEventRingCapacity];
   const std::uint64_t replaced = slot.published_sequence.exchange(0, std::memory_order_acq_rel);
   if (replaced != 0) {
-    g_combat_overflow_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().overflow_count.fetch_add(1, std::memory_order_relaxed);
   }
   slot.record = record;
   slot.published_sequence.store(sequence, std::memory_order_release);
@@ -466,7 +479,7 @@ void store_combat_marker(CombatCausalMarker *markers, std::uint64_t state_epoch,
     LOGE("combat capture rejected reason=causal-marker-capacity "
          "epoch=%llu nativeObjectId=%u sequence=%llu",
          static_cast<unsigned long long>(state_epoch), native_object_id, static_cast<unsigned long long>(sequence));
-    g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   selected->used = true;
@@ -525,7 +538,7 @@ std::int32_t combat_damage_hook(void *component, std::int32_t requested, std::in
     LOGE("combat capture rejected reason=damage-post-state tick=%d "
          "targetNativeObjectId=%u",
          context.tick, record.target.native_object_id);
-    g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
     return lethal;
   }
   record.requested_amount = requested;
@@ -568,7 +581,7 @@ std::int32_t combat_damage_hook(void *component, std::int32_t requested, std::in
          context.tick, record.target.native_object_id, requested, native_actual, expected_actual, record.pre_hp,
          record.post_hp, record.pre_builtin_shield, record.post_builtin_shield, record.pre_buff_shield,
          record.post_buff_shield, record.lethal ? 1 : 0);
-    g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
     return lethal;
   }
   record.actual_amount = native_actual;
@@ -595,7 +608,7 @@ std::int32_t combat_damage_hook(void *component, std::int32_t requested, std::in
     death.kind = CombatRawKind::Death;
     death.cause_sequence = damage_sequence;
     const std::uint64_t death_sequence = publish_combat_record(death);
-    store_combat_marker(g_combat_death_markers, context.state_epoch, record.target.native_object_id, death_sequence);
+    store_combat_marker(combatEvents().death_markers, context.state_epoch, record.target.native_object_id, death_sequence);
   }
   return lethal;
 }
@@ -669,12 +682,12 @@ static void* combat_object_manager_from_game_manager(void* game_manager){
 // game manager may (re)derive the object manager, and the derived vector must
 // be readable before the store is published.
 static void bind_combat_event_object_manager(void* game_manager){
- if(game_manager==nullptr||g_combat_game_manager.load(std::memory_order_acquire)!=game_manager)return;
+ if(game_manager==nullptr||combatEvents().game_manager.load(std::memory_order_acquire)!=game_manager)return;
  void* object_manager=combat_object_manager_from_game_manager(game_manager);
  void** objects=nullptr;std::int32_t count=0;
  if(read_combat_object_vector(object_manager,&objects,&count)){
   (void)objects;(void)count;
-  g_combat_object_manager.store(object_manager,std::memory_order_release);
+  combatEvents().object_manager.store(object_manager,std::memory_order_release);
  }
 }
 // Android end_combat_event_epoch:417-424: a mismatched manager is ignored; a
@@ -682,19 +695,24 @@ static void bind_combat_event_object_manager(void* game_manager){
 // survive until the next begin).
 static void end_combat_event_epoch(void* game_manager, std::uint64_t generation = 0,
                                    std::uint64_t state_epoch = 0) {
- std::lock_guard<std::mutex> lock(g_combat_epoch_mutex);
- if(game_manager!=nullptr&&g_combat_game_manager.load(std::memory_order_acquire)!=game_manager)return;
- if (generation != 0 && (g_combat_generation.load() != generation ||
-                        g_combat_state_epoch.load() != state_epoch)) return;
+ std::lock_guard<std::mutex> lock(combatEvents().epoch_mutex);
+ if(game_manager!=nullptr&&combatEvents().game_manager.load(std::memory_order_acquire)!=game_manager)return;
+ if (generation != 0 && (combatEvents().generation.load() != generation ||
+                        combatEvents().state_epoch.load() != state_epoch)) return;
  dagger_end_owned_epoch();
- if (generation != 0) {
+ // Home closes the same capture as a generation-scoped teardown.
+ // Physical bindings (locally_bound) survive for the next prepare.
+ // A detached analysis window does not own the shared capture gate.
+ if (::crprobe::replay::detached) {
+  ::crprobe::replay::detached->combat_bound = false;
+ } else {
   g_combat_hooks_enabled.store(false, std::memory_order_release);
   g_combat_hooks_attested.store(false, std::memory_order_release);
   g_combat_hooks_installed.store(false, std::memory_order_release);
  }
- g_combat_epoch_active.store(false,std::memory_order_release);
- g_combat_object_manager.store(nullptr,std::memory_order_release);
- g_combat_game_manager.store(nullptr,std::memory_order_release);
+ combatEvents().epoch_active.store(false,std::memory_order_release);
+ combatEvents().object_manager.store(nullptr,std::memory_order_release);
+ combatEvents().game_manager.store(nullptr,std::memory_order_release);
 }
 static bool exact_combat_projectile(const void* object){
  const auto a=reinterpret_cast<std::uint64_t>(object);std::uint64_t vptr=0,getter=0,data=0;std::uint32_t mov=0,ret=0,id=0;
@@ -734,7 +752,7 @@ void combat_spawn_hook(void *object_manager, void *object, std::int32_t option, 
     return;
   }
   if (context.object_manager == nullptr) {
-    g_combat_object_manager.store(object_manager, std::memory_order_release);
+    combatEvents().object_manager.store(object_manager, std::memory_order_release);
     context.object_manager = object_manager;
   }
   if (context.object_manager != object_manager) {
@@ -754,14 +772,14 @@ void combat_spawn_hook(void *object_manager, void *object, std::int32_t option, 
   if (g_combat_remaining_spawn_provenance_observer != nullptr) {
     g_combat_remaining_spawn_provenance_observer(object_manager, object, &record);
   }
-  if (g_combat_active_deployment.validated && g_combat_active_deployment.generation == context.generation &&
-      g_combat_active_deployment.state_epoch == context.state_epoch) {
-    record.deployment = g_combat_active_deployment;
-    if (g_combat_active_deployment.owner >= 0 && g_combat_active_deployment.owner < kPlayerCount) {
-      g_combat_pending_deployments[g_combat_active_deployment.owner] = {};
+  if (combatEventsThread().active_deployment.validated && combatEventsThread().active_deployment.generation == context.generation &&
+      combatEventsThread().active_deployment.state_epoch == context.state_epoch) {
+    record.deployment = combatEventsThread().active_deployment;
+    if (combatEventsThread().active_deployment.owner >= 0 && combatEventsThread().active_deployment.owner < kPlayerCount) {
+      combatEventsThread().pending_deployments[combatEventsThread().active_deployment.owner] = {};
     }
   } else if (record.target.owner >= 0 && record.target.owner < kPlayerCount) {
-    const CombatDeploymentContext &pending = g_combat_pending_deployments[record.target.owner];
+    const CombatDeploymentContext &pending = combatEventsThread().pending_deployments[record.target.owner];
     const bool card_identity_matches =
         record.target.card_id > 0 &&
         (static_cast<std::uint32_t>(record.target.card_id) == pending.played_card_global_id ||
@@ -832,9 +850,9 @@ void combat_remove_hook(void *object_manager, void *object) {
     return;
   }
   const CombatCausalMarker death =
-      consume_combat_marker(g_combat_death_markers, context.state_epoch, record.target.native_object_id);
+      consume_combat_marker(combatEvents().death_markers, context.state_epoch, record.target.native_object_id);
   const CombatCausalMarker terminal =
-      consume_combat_marker(g_combat_terminal_markers, context.state_epoch, record.target.native_object_id);
+      consume_combat_marker(combatEvents().terminal_markers, context.state_epoch, record.target.native_object_id);
   if (death.used) {
     record.cause_sequence = death.sequence;
   } else if (terminal.used) {
@@ -896,13 +914,13 @@ std::int32_t combat_impact_hook(void *projectile, void *candidate, std::int32_t 
          context.tick, record.projectile.native_object_id, record.target.native_object_id, pre_count, pre_capacity,
          post_count, post_capacity, processed_readable ? 1 : 0, static_cast<std::int32_t>(target_decision),
          last_processed, result);
-    g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
     return result;
   }
   const std::uint64_t sequence = publish_combat_record(record);
   impact_outcomes[sequence?3:2].fetch_add(1);
   if (read_object_field<std::uint8_t>(projectile, 0x170) != 0) {
-    store_combat_marker(g_combat_terminal_markers, context.state_epoch, record.projectile.native_object_id, sequence,
+    store_combat_marker(combatEvents().terminal_markers, context.state_epoch, record.projectile.native_object_id, sequence,
                         CombatTerminalReason::ObjectImpact);
   }
   return result;
@@ -959,7 +977,7 @@ void combat_terminal_hook(void *projectile) {
     record.destination_after_x = read_object_field<std::int32_t>(projectile, 0x120);
     record.destination_after_y = read_object_field<std::int32_t>(projectile, 0x124);
     const std::uint64_t sequence = publish_combat_record(record);
-    store_combat_marker(g_combat_terminal_markers, context.state_epoch, record.projectile.native_object_id, sequence,
+    store_combat_marker(combatEvents().terminal_markers, context.state_epoch, record.projectile.native_object_id, sequence,
                         record.terminal_reason);
   }
 }
@@ -994,9 +1012,9 @@ void combat_remove_index_hook(void *object_manager, std::uint64_t index, void *o
     return;
   }
   const CombatCausalMarker death =
-      consume_combat_marker(g_combat_death_markers, context.state_epoch, record.target.native_object_id);
+      consume_combat_marker(combatEvents().death_markers, context.state_epoch, record.target.native_object_id);
   const CombatCausalMarker terminal =
-      consume_combat_marker(g_combat_terminal_markers, context.state_epoch, record.target.native_object_id);
+      consume_combat_marker(combatEvents().terminal_markers, context.state_epoch, record.target.native_object_id);
   if (death.used) {
     record.cause_sequence = death.sequence;
   } else if (terminal.used) {
@@ -1006,7 +1024,7 @@ void combat_remove_index_hook(void *object_manager, std::uint64_t index, void *o
   publish_combat_record(record);
 }
 struct NativeCardSelection {std::uint64_t card_data=0,secondary_data=0;std::uint32_t packed=0;};
-static MatchState armed_match_snapshot{};
+static ::crprobe::replay::WorldLocal<MatchState> armed_matches;
 static std::atomic<std::uint64_t> consume_calls{0};
 static void (*g_original_combat_consume_card)(void*,const NativeCardSelection*,std::int32_t,std::int32_t,std::int32_t,std::int32_t)=nullptr;
 constexpr std::uintptr_t kCombatConsumeCardOffset=0x625e1c;
@@ -1130,15 +1148,15 @@ static void remember_enqueued_mirror_descriptor(std::uint64_t manager,const char
     const cr_combat_deployment::QueuedMirrorProof proof{
         false,capture.generation,capture.state_epoch,owner,slot,capture.tick,
         {descriptor.card_data,descriptor.secondary_data,descriptor.packed}};
-    std::lock_guard<std::mutex> lock(g_combat_queued_mirror_mutex);
-    if (!g_combat_epoch_active.load(std::memory_order_acquire) ||
-        !g_combat_hooks_enabled.load(std::memory_order_acquire) ||
-        g_combat_game_manager.load(std::memory_order_acquire)!=capture.game_manager ||
-        g_combat_generation.load(std::memory_order_acquire)!=capture.generation ||
-        g_combat_state_epoch.load(std::memory_order_acquire)!=capture.state_epoch) return;
-    if (!g_combat_queued_mirror_proofs.remember(proof)) {
+    std::lock_guard<std::mutex> lock(combatEvents().queued_mirror_mutex);
+    if (!combatEvents().epoch_active.load(std::memory_order_acquire) ||
+        !::crprobe::replay::combat_gate(g_combat_hooks_enabled.load(std::memory_order_acquire)) ||
+        combatEvents().game_manager.load(std::memory_order_acquire)!=capture.game_manager ||
+        combatEvents().generation.load(std::memory_order_acquire)!=capture.generation ||
+        combatEvents().state_epoch.load(std::memory_order_acquire)!=capture.state_epoch) return;
+    if (!combatEvents().queued_mirror_proofs.remember(proof)) {
       LOGE("combat capture rejected reason=queued-mirror-proof-capacity tick=%d owner=%d",capture.tick,owner);
-      g_combat_rejected_capture_count.fetch_add(1,std::memory_order_relaxed);
+      combatEvents().rejected_capture_count.fetch_add(1,std::memory_order_relaxed);
     }
     return;
   }
@@ -1152,23 +1170,23 @@ static bool capture_combat_deployment(const CombatCaptureContext& capture,void* 
  if(form<0||form>5||slot<0||slot>=8)return false;
  void** objects=nullptr;std::int32_t count=0;if(!read_combat_object_vector(capture.object_manager,&objects,&count))return false;
  int owner=-1;
- for(int candidate=0;candidate<kPlayerCount;++candidate){std::uint64_t player=0;if(!read_combat_player_state(armed_match_snapshot.world,candidate,&player))return false;if(player==reinterpret_cast<std::uint64_t>(owner_root)){if(owner!=-1)return false;owner=candidate;}}
+ for(int candidate=0;candidate<kPlayerCount;++candidate){std::uint64_t player=0;if(!read_combat_player_state(armed_matches.get().world,candidate,&player))return false;if(player==reinterpret_cast<std::uint64_t>(owner_root)){if(owner!=-1)return false;owner=candidate;}}
  if(owner<0)return false;
- const auto root=read_combat_deck_state(armed_match_snapshot.world,owner,slot);
+ const auto root=read_combat_deck_state(armed_matches.get().world,owner,slot);
  std::uint32_t root_id=0;
  if(!root || !read_u32(root+0x40,&root_id) || static_cast<std::int32_t>(root_id)<=0){
   LOGE("deployment validation rejected at live-player-card-state owner=%d slot=%d",owner,slot);
   return false;
  }
  HookSelectionIdentity identity{};
- const bool rebuilt_available=engine_hook_selection_identity(armed_match_snapshot,image_base,owner,slot,&identity);
+ const bool rebuilt_available=engine_hook_selection_identity(armed_matches.get(),image_base,owner,slot,&identity);
  if(rebuilt_available && (identity.player!=reinterpret_cast<std::uint64_t>(owner_root) ||
      identity.slot_card_data!=root || identity.card_id!=root_id))return false;
  const cr_combat_deployment::DescriptorIdentity consumed{selection.card_data,selection.secondary_data,selection.packed},rebuilt{identity.card_data,identity.secondary_data,identity.packed};
  bool mirror=false;
  if(selection.card_data!=root){
-  std::lock_guard<std::mutex> lock(g_combat_queued_mirror_mutex);
-  const bool queued=g_combat_queued_mirror_proofs.consume(
+  std::lock_guard<std::mutex> lock(combatEvents().queued_mirror_mutex);
+  const bool queued=combatEvents().queued_mirror_proofs.consume(
       root_id,root,consumed,capture.generation,capture.state_epoch,owner,slot,capture.tick);
   mirror=queued || (rebuilt_available && cr_combat_deployment::exact_mirror_descriptor_match(root_id,consumed,rebuilt));
   if(!mirror)return false;
@@ -1186,25 +1204,25 @@ static bool capture_combat_deployment(const CombatCaptureContext& capture,void* 
  if(!mirror&&form!=cr_combat_deployment::kHeroFormCode&&selection.secondary_data){
   std::uint32_t secondary=0;if(!read_u32(selection.secondary_data+0x40,&secondary)||!secondary||(effective&&secondary!=effective))return false;effective=secondary;
  }
- result->validated=true;result->generation=capture.generation;result->state_epoch=capture.state_epoch;result->deployment_sequence=g_combat_next_deployment_sequence.fetch_add(1);result->owner=owner;result->played_card_global_id=root_id;result->effective_card_global_id=effective;result->card_parameter=selection.packed;result->deck_slot=slot;result->cost=cost;result->form_code=form;result->consumed_tick=capture.tick;
+ result->validated=true;result->generation=capture.generation;result->state_epoch=capture.state_epoch;result->deployment_sequence=combatEvents().next_deployment_sequence.fetch_add(1);result->owner=owner;result->played_card_global_id=root_id;result->effective_card_global_id=effective;result->card_parameter=selection.packed;result->deck_slot=slot;result->cost=cost;result->form_code=form;result->consumed_tick=capture.tick;
  return result->deployment_sequence!=0;
 }
 
 void combat_consume_card_hook(void *owner_root, const NativeCardSelection *descriptor, std::int32_t argument_two,
                               std::int32_t argument_three, std::int32_t argument_four, std::int32_t argument_five) {
   consume_calls.fetch_add(1,std::memory_order_relaxed);
-  const CombatDeploymentContext previous = g_combat_active_deployment;
+  const CombatDeploymentContext previous = combatEventsThread().active_deployment;
   CombatDeploymentContext deployment;
   CombatCaptureContext capture;
   const bool capture_active = current_combat_capture_context(&capture);
   const bool deployment_valid =
       capture_active && capture_combat_deployment(capture, owner_root, descriptor, &deployment);
   if (capture_active && !deployment_valid) {
-    g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+    combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
   }
-  g_combat_active_deployment = deployment_valid ? deployment : CombatDeploymentContext{};
+  combatEventsThread().active_deployment = deployment_valid ? deployment : CombatDeploymentContext{};
   if (deployment_valid && deployment.owner >= 0 && deployment.owner < kPlayerCount) {
-    g_combat_pending_deployments[deployment.owner] = deployment;
+    combatEventsThread().pending_deployments[deployment.owner] = deployment;
   }
   g_original_combat_consume_card(owner_root, descriptor, argument_two, argument_three, argument_four, argument_five);
   if (deployment_valid) {
@@ -1212,7 +1230,7 @@ void combat_consume_card_hook(void *owner_root, const NativeCardSelection *descr
     record.deployment = deployment;
     publish_combat_record(record);
   }
-  g_combat_active_deployment = previous;
+  combatEventsThread().active_deployment = previous;
 }
 static std::atomic<std::uint64_t> heal_calls{0},deflect_calls{0};
 static void (*g_original_combat_heal)(void*,std::int32_t,std::int32_t,void*,std::int32_t,std::int32_t,std::int32_t)=nullptr;
@@ -1299,14 +1317,14 @@ extern "C" void cr_ios_combat_heal_bridge(void *component, std::int32_t requeste
              component_vector_valid ? 1 : 0, type_two_present ? 1 : 0, requested, modifier, record.pre_hp,
              record.post_hp, live_maximum_hp, record.pre_builtin_shield, record.post_builtin_shield,
              live_maximum_shield);
-        g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+        combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
         return;
       }
     } else {
       LOGE("combat capture rejected reason=heal-post-state tick=%d "
            "targetNativeObjectId=%u membershipKnown=%d memberAfter=%d",
            context.tick, record.target.native_object_id, membership_known ? 1 : 0, member_after ? 1 : 0);
-      g_combat_rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
+      combatEvents().rejected_capture_count.fetch_add(1, std::memory_order_relaxed);
       return;
     }
   }
@@ -1362,7 +1380,7 @@ static bool area_source_data_id(const void* object,std::int32_t* id){std::uint64
 static bool area_tick_context_push(void* area){
  CombatCaptureContext context{};if(!current_combat_capture_context(&context)||!context.object_manager)return false;CombatEntityFact fact{};capture_combat_entity(area,context.object_manager,&fact);std::uint64_t vp=0;std::int32_t gid=0;
  if(!fact.validated||!fact.present||fact.object_kind!=3||!read_u64(reinterpret_cast<std::uint64_t>(area),&vp)||vp!=image_base+0x1422e00||!area_source_data_id(area,&gid))return false;
- if(area_tick_depth>=16){area_source_rejected.fetch_add(1);g_combat_rejected_capture_count.fetch_add(1);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(context.generation,context.state_epoch,context.tick,539);return false;}
+ if(area_tick_depth>=16){area_source_rejected.fetch_add(1);combatEvents().rejected_capture_count.fetch_add(1);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(context.generation,context.state_epoch,context.tick,539);return false;}
  area_scope_pushes.fetch_add(1);auto& pending=area_tick_scopes[area_tick_depth++];pending={true,context,area,fact.native_object_id,gid,vp-image_base};return true;
 }
 static void combat_area_effect_tick_hook(void* area){area_tick_calls.fetch_add(1);const bool pushed=area_tick_context_push(area);g_original_area_effect_tick(area);if(pushed){--area_tick_depth;area_tick_scopes[area_tick_depth]={};}}
@@ -1370,7 +1388,7 @@ static void apply_area_tick_spawn_provenance(void* object_manager,void* object,C
  if(apply_action_spawn_provenance(object_manager,object,record))return;
  if(!record||!area_tick_depth)return;area_scope_nested_callbacks.fetch_add(1);const auto& pending=area_tick_scopes[area_tick_depth-1];if(!pending.active||!object||object==pending.area_pointer||!object_manager)return;
  CombatCaptureContext context{};if(!current_combat_capture_context(&context))return;if(!context.object_manager)context.object_manager=object_manager;
- auto reject=[&](){area_source_rejected.fetch_add(1);g_combat_rejected_capture_count.fetch_add(1);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(context.generation,context.state_epoch,context.tick,959);};
+ auto reject=[&](){area_source_rejected.fetch_add(1);combatEvents().rejected_capture_count.fetch_add(1);if(g_remaining_reject_note!=nullptr)g_remaining_reject_note(context.generation,context.state_epoch,context.tick,959);};
  if(context.object_manager!=object_manager||context.generation!=pending.capture.generation||context.state_epoch!=pending.capture.state_epoch){reject();return;}
  CombatEntityFact source{};capture_combat_entity(pending.area_pointer,object_manager,&source);std::uint64_t vp=0;std::int32_t source_gid=-1,child_gid=-1;
  if(!source.validated||!source.present||source.native_object_id!=pending.area_native_object_id||source.native_object_id==record->target.native_object_id||source.object_kind!=3||!read_u64(reinterpret_cast<std::uint64_t>(pending.area_pointer),&vp)||vp-image_base!=pending.area_vtable_offset||pending.area_vtable_offset!=0x1422e00||!area_source_data_id(pending.area_pointer,&source_gid)||!area_source_data_id(object,&child_gid)||source_gid!=pending.area_data_global_id){reject();return;}
@@ -1697,8 +1715,8 @@ bool eta_tower_target_context(const dagger_post_action::Owner& owner,std::uint64
 // no manager/generation/epoch precondition is imposed here.
 bool eta_provider_state(EtaProviderState *out) {
   if (out == nullptr) return false;
-  out->attested = eta_partial::g_combat_hooks_attested.load(std::memory_order_acquire);
-  out->installed = eta_partial::g_combat_hooks_installed.load(std::memory_order_acquire);
+  out->attested = ::crprobe::replay::combat_gate(eta_partial::g_combat_hooks_attested.load(std::memory_order_acquire));
+  out->installed = ::crprobe::replay::combat_gate(eta_partial::g_combat_hooks_installed.load(std::memory_order_acquire));
   return true;
 }
 // B05/CU-000523: static install proof. The shared remaining gate runs at
@@ -1801,7 +1819,7 @@ static bool eta_begin_owned_epoch(const MatchState& state,bool before_load,char*
   }
   std::uint64_t current=0;read_u64(image.base+slot,&current);
   if(current && current!=reinterpret_cast<std::uint64_t>(&combat_damage_hook)){json.begin_object();json.field("ok",false);json.field("error","foreign-callback-slot");json.end_object();return false;}
-  std::lock_guard<std::mutex> lock(g_combat_epoch_mutex);
+  std::lock_guard<std::mutex> lock(combatEvents().epoch_mutex);
   g_combat_hooks_enabled.store(false);
   g_original_combat_damage=reinterpret_cast<Damage>(image.base+cave+32);
   g_original_combat_impact=reinterpret_cast<decltype(g_original_combat_impact)>(image.base+extra[0].cave+32);
@@ -1815,21 +1833,21 @@ static bool eta_begin_owned_epoch(const MatchState& state,bool before_load,char*
   g_original_area_effect_tick=reinterpret_cast<decltype(g_original_area_effect_tick)>(image.base+extra[8].cave+32);g_combat_remaining_spawn_provenance_observer=&apply_area_tick_spawn_provenance;area_tick_calls.store(0);area_source_records.store(0);area_source_rejected.store(0);area_scope_pushes.store(0);area_scope_nested_callbacks.store(0);
   if(!bind_action_spawn_verified_originals(reinterpret_cast<decltype(g_original_action_spawn_execute)>(image.base+extra[9].cave+32),reinterpret_cast<decltype(g_original_pending_object_add)>(image.base+extra[10].cave+32))){json.begin_object();json.field("ok",false);json.field("error","action-spawn-original-binding-conflict");json.end_object();return false;}
   cr_ios_action_mode1_original=reinterpret_cast<void*>(image.base+extra[11].cave+32);mode1_calls.store(0);mode1_matching_calls.store(0);mode1_stored.store(0);mode1_rejected.store(0);reset_mode1_tuples();
-  g_action_spawn_contract.clear_pending();reset_action_entry_diagnostics();action_spawn_calls.store(0);action_scope_pushes.store(0);pending_add_calls.store(0);pending_source_stores.store(0);action_source_records.store(0);
+  g_action_spawn_contract.get().clear_pending();reset_action_entry_diagnostics();action_spawn_calls.store(0);action_scope_pushes.store(0);pending_add_calls.store(0);pending_source_stores.store(0);action_source_records.store(0);
   heal_calls.store(0);deflect_calls.store(0);
-  armed_match_snapshot=state;consume_calls.store(0);g_combat_active_deployment={};for(auto& d:g_combat_pending_deployments)d={};
+  armed_matches.get()=state;consume_calls.store(0);combatEventsThread().active_deployment={};for(auto& d:combatEventsThread().pending_deployments)d={};
   for(auto& count:impact_outcomes)count.store(0);
   indexed_remove_calls.store(0);impact_probe_count.store(0);for(auto& p:impact_probes)p={};
   for(auto& c:lifecycle_calls)c.store(0);
-  for(auto& s:g_combat_event_ring)s.published_sequence.store(0);
-  for(auto& m:g_combat_death_markers)m={};
-  for(auto& m:g_combat_terminal_markers)m={};
+  for(auto& s:combatEvents().event_ring)s.published_sequence.store(0);
+  for(auto& m:combatEvents().death_markers)m={};
+  for(auto& m:combatEvents().terminal_markers)m={};
   {
-   std::lock_guard<std::mutex> proof_lock(g_combat_queued_mirror_mutex);
-   g_combat_queued_mirror_proofs.clear();
+   std::lock_guard<std::mutex> proof_lock(combatEvents().queued_mirror_mutex);
+   combatEvents().queued_mirror_proofs.clear();
   }
-  g_combat_epoch_first_sequence.store(g_combat_next_sequence.load());g_combat_overflow_count.store(0);g_combat_rejected_capture_count.store(0);callback_count.store(0);
-  g_combat_game_manager.store(reinterpret_cast<void*>(state.manager));g_combat_object_manager.store(nullptr,std::memory_order_release);g_combat_generation.store(state.generation);g_combat_state_epoch.store(state.state_epoch);
+  combatEvents().epoch_first_sequence.store(combatEvents().next_sequence.load());combatEvents().overflow_count.store(0);combatEvents().rejected_capture_count.store(0);callback_count.store(0);
+  combatEvents().game_manager.store(reinterpret_cast<void*>(state.manager));combatEvents().object_manager.store(nullptr,std::memory_order_release);combatEvents().generation.store(state.generation);combatEvents().state_epoch.store(state.state_epoch);
   // Android begin_combat_event_epoch:386-401 leaves the object manager null;
   // bind_combat_event_object_manager:403-415 runs after the load/channel decode
   // (cr_replay_probe.cpp:8567 / cold_player_scene.inc:142), never at begin.
@@ -1840,7 +1858,7 @@ static bool eta_begin_owned_epoch(const MatchState& state,bool before_load,char*
   std::uint64_t after=0;const bool bound=read_u64(image.base+slot,&after)&&after==callback;
   bool all_bound=bound;
   for(const auto& e:extra){std::memcpy(reinterpret_cast<void*>(image.base+e.slot),&e.callback,8);std::uint64_t after=0;all_bound=all_bound&&read_u64(image.base+e.slot,&after)&&after==e.callback;}
-  locally_bound=all_bound;capture_enabled_before_load=before_load;load_commit_matched=false;g_combat_epoch_active.store(all_bound);g_combat_hooks_enabled.store(all_bound);g_combat_hooks_attested.store(false);g_combat_hooks_installed.store(false);
+  locally_bound=all_bound;capture_enabled_before_load=before_load;load_commit_matched=false;combatEvents().epoch_active.store(all_bound);g_combat_hooks_enabled.store(all_bound);g_combat_hooks_attested.store(false);g_combat_hooks_installed.store(false);
   return all_bound;
 }
 static bool eta_prepare_combat_load(const MatchState& pending,char* response,std::size_t capacity){
@@ -1881,10 +1899,10 @@ bool eta_prepare_owned_load(const MatchState& pending,char* response,std::size_t
  if(!eta_prepare_combat_load(pending,response,capacity))return false;
  {
   using namespace eta_partial;
-  std::lock_guard<std::mutex> lock(g_combat_epoch_mutex);
-  if (pending.manager != reinterpret_cast<std::uint64_t>(g_combat_game_manager.load()) ||
-      pending.generation != g_combat_generation.load() ||
-      pending.state_epoch != g_combat_state_epoch.load()) return false;
+  std::lock_guard<std::mutex> lock(combatEvents().epoch_mutex);
+  if (pending.manager != reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load()) ||
+      pending.generation != combatEvents().generation.load() ||
+      pending.state_epoch != combatEvents().state_epoch.load()) return false;
   if (dagger_prepare_owned_load(pending)) return true;
  }
  eta_abandon_scene_epoch({pending.manager, pending.generation, pending.state_epoch, true});
@@ -1892,20 +1910,20 @@ bool eta_prepare_owned_load(const MatchState& pending,char* response,std::size_t
 }
 static bool eta_commit_prepared_load(const MatchState& committed, bool prepare_tower){
  using namespace eta_partial;
- std::lock_guard<std::mutex> lock(g_combat_epoch_mutex);
- const auto om=reinterpret_cast<std::uint64_t>(g_combat_object_manager.load());
- if(!committed.valid||committed.fixture||!g_combat_epoch_active.load()||committed.manager!=reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())||committed.generation!=g_combat_generation.load()||committed.state_epoch!=g_combat_state_epoch.load()||(om&&om!=committed.object_manager))return false;
+ std::lock_guard<std::mutex> lock(combatEvents().epoch_mutex);
+ const auto om=reinterpret_cast<std::uint64_t>(combatEvents().object_manager.load());
+ if(!committed.valid||committed.fixture||!combatEvents().epoch_active.load()||committed.manager!=reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())||committed.generation!=combatEvents().generation.load()||committed.state_epoch!=combatEvents().state_epoch.load()||(om&&om!=committed.object_manager))return false;
  struct DaggerCommitScope {
   bool accepted=false;
   ~DaggerCommitScope(){if(!accepted)dagger_end_owned_epoch();}
  } dagger_commit;
  bind_combat_event_object_manager(reinterpret_cast<void*>(committed.manager));
- if(g_combat_object_manager.load(std::memory_order_acquire)!=reinterpret_cast<void*>(committed.object_manager))return false;
+ if(combatEvents().object_manager.load(std::memory_order_acquire)!=reinterpret_cast<void*>(committed.object_manager))return false;
  // A cold scene has no usable world before packet decode. The tower binder
  // owns its own readiness; failure leaves tower unavailable without erasing
  // the combat and sibling records already captured for the same epoch.
  if (prepare_tower) (void)dagger_prepare_owned_load(committed);
- armed_match_snapshot=committed;load_commit_matched=true;
+ armed_matches.get()=committed;load_commit_matched=true;
  // A1: real attestation, never a constant. The hook set is attested only when
  // every callback slot read back bound AND the loaded image is the pinned
  // executable by byte evidence (the same measurement as eta-verify-image).
@@ -1964,6 +1982,36 @@ bool eta_rebind_owned_epoch(const MatchState& owner,char* response,std::size_t c
 // The load boundary (Android cr_replay_probe.cpp:8525-8528) begins the epoch
 // with the predicted identity before loadReplay: close combat, run the five
 // sibling begins in Android order, then the combat half prepares/commits.
+// A private world never publishes an engine owner or installs physical
+// callbacks. Publish only its freshly decoded, verified manager identity.
+// A process without a committed carrier can still do physical rollouts.
+bool eta_bind_analysis_world(void *manager, std::uint32_t generation) {
+  using namespace eta_partial;
+  if (!replay::detached || !manager || !generation || !locally_bound ||
+      !g_combat_hooks_installed.load() || !g_combat_hooks_attested.load()) return false;
+  auto &ring = combatEvents();
+  std::lock_guard<std::mutex> lock(ring.epoch_mutex);
+  if (ring.epoch_active.load()) return false;
+  MatchState state{};
+  state.manager = reinterpret_cast<std::uint64_t>(manager);
+  state.generation = state.state_epoch = generation;
+  const char *reason = "";
+  if (!read_field(state.manager, "kManagerWorldFieldOffset", 8, &state.world, &reason) || !state.world)
+    return false;
+  ring.game_manager.store(manager);
+  bind_combat_event_object_manager(manager);
+  state.object_manager = reinterpret_cast<std::uint64_t>(ring.object_manager.load());
+  if (!state.object_manager) { ring.game_manager.store(nullptr); return false; }
+  state.valid = true;
+  armed_matches.get() = state;
+  ring.generation.store(generation);
+  ring.state_epoch.store(generation);
+  dagger_begin_analysis_epoch(state);
+  replay::detached->combat_bound = true;
+  ring.epoch_active.store(true, std::memory_order_release);
+  return true;
+}
+
 bool eta_begin_runtime_telemetry_epoch_pending(const MatchState& state){
  if(!state.valid||state.fixture||state.manager==0||state.generation==0||state.state_epoch==0)return false;
  eta_partial::end_combat_event_epoch(nullptr);
@@ -2014,9 +2062,9 @@ void eta_abandon_scene_epoch(const SceneEpochAttempt& attempt) {
 void eta_bind_scene_object_manager(const SceneEpochAttempt& attempt) {
   if (!attempt.prepared) return;
   using namespace eta_partial;
-  std::lock_guard<std::mutex> lock(g_combat_epoch_mutex);
-  if (g_combat_generation.load() == attempt.generation &&
-      g_combat_state_epoch.load() == attempt.state_epoch)
+  std::lock_guard<std::mutex> lock(combatEvents().epoch_mutex);
+  if (combatEvents().generation.load() == attempt.generation &&
+      combatEvents().state_epoch.load() == attempt.state_epoch)
     bind_combat_event_object_manager(reinterpret_cast<void*>(attempt.manager));
 }
 void eta_end_runtime_telemetry_epoch(){
@@ -2027,11 +2075,10 @@ void eta_end_runtime_telemetry_epoch(){
  // (terminal/frames stay until the next battle start, local_app_scene.inc:231-235).
  probe_native_step_release_owner();
 }
-// Android end_combat_event_epoch:417-424 is the configure pre-hook teardown: it
-// closes the epoch and clears both manager stores, then the port's own gates are
-// dropped. Keeping the manager clear is what stops a stale pointer surviving
-// into the next epoch.
-void eta_before_owned_configure(){probe_native_step_disarm();using namespace eta_partial;end_combat_event_epoch(nullptr);g_combat_hooks_enabled.store(false);g_combat_epoch_active.store(false);g_combat_hooks_attested.store(false);g_combat_hooks_installed.store(false);}
+void eta_before_owned_configure(){
+ probe_native_step_disarm();
+ eta_partial::end_combat_event_epoch(nullptr);
+}
 // A2: measured ring facts from current native state. installed comes from the
 // physical slot read-back, attested from the computed epoch attestation. Both
 // the identity test and completeness mirror the original envelope exactly
@@ -2042,29 +2089,29 @@ void eta_before_owned_configure(){probe_native_step_disarm();using namespace eta
 // No field is a hardcoded assertion; an incomplete ring reports itself.
 static void combat_facts_from_state(std::uint64_t manager,std::uint32_t generation,std::uint32_t epoch,AtomicCombatFacts* out){
  using namespace eta_partial;
- if(!out)return;out->installed=locally_bound;out->attested=g_combat_hooks_attested.load();
- out->rejected_capture_count=g_combat_rejected_capture_count.load();
- out->identity_matches=out->installed&&g_combat_epoch_active.load()&&
-   reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())==manager&&
-   g_combat_generation.load()==generation&&g_combat_state_epoch.load()==epoch;
- const auto next=g_combat_next_sequence.load();
- const auto epoch_first=g_combat_epoch_first_sequence.load();
+ if(!out)return;out->installed=locally_bound;out->attested=::crprobe::replay::combat_gate(g_combat_hooks_attested.load());
+ out->rejected_capture_count=combatEvents().rejected_capture_count.load();
+ out->identity_matches=out->installed&&combatEvents().epoch_active.load()&&
+   reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())==manager&&
+   combatEvents().generation.load()==generation&&combatEvents().state_epoch.load()==epoch;
+ const auto next=combatEvents().next_sequence.load();
+ const auto epoch_first=combatEvents().epoch_first_sequence.load();
  const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
  out->events_empty=(next==first);
  out->next_sequence=next;
  out->epoch_first_sequence=out->identity_matches?epoch_first:next;
- out->overflow_count=out->identity_matches?g_combat_overflow_count.load():0;
+ out->overflow_count=out->identity_matches?combatEvents().overflow_count.load():0;
  out->complete=!out->installed||(out->identity_matches&&out->rejected_capture_count==0);
 }
 bool eta_original_event_records_json(char* response,std::size_t capacity){
  using namespace eta_partial;
  MatchState current{};std::size_t used=0;crprobe::original_event_codec::JsonWriter json(response,capacity,used);
- const auto generation=g_combat_generation.load(),epoch=g_combat_state_epoch.load();
- if(!engine_match_state(&current)||!g_combat_epoch_active.load()||current.manager!=reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())||current.generation!=generation||current.state_epoch!=epoch){
+ const auto generation=combatEvents().generation.load(),epoch=combatEvents().state_epoch.load();
+ if(!engine_match_state(&current)||!combatEvents().epoch_active.load()||current.manager!=reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())||current.generation!=generation||current.state_epoch!=epoch){
   json.begin_object();json.field("ok",false);json.field("error","event-ring-epoch-inactive-or-changed");json.field("diagnosticOnly",true);json.end_object();return true;
  }
  std::uint64_t tick=0;const char* reason="";if(!read_field(current.manager,"kManagerTickFieldOffset",4,&tick,&reason))return false;
- const auto next=g_combat_next_sequence.load();const auto epoch_first=g_combat_epoch_first_sequence.load();const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
+ const auto next=combatEvents().next_sequence.load();const auto epoch_first=combatEvents().epoch_first_sequence.load();const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
  // local_event_delta.inc:1-2 keeps one ordered consumer per ring. This route is
  // the port's diagnostic twin (eta-original-events, diagnosticOnly:true), so it
  // keeps the full retained window; eta_atomic_event_json is ring 0's consumer.
@@ -2073,9 +2120,9 @@ bool eta_original_event_records_json(char* response,std::size_t capacity){
  AtomicCombatFacts facts{};combat_facts_from_state(current.manager,generation,epoch,&facts);
  json.field("physicalEntrySetBound",locally_bound);json.field("hookSetInstalled",facts.installed);json.field("hookSetAttested",facts.attested);json.field("complete",facts.complete);json.field("captureStartTick",capture_start_tick);json.field("captureEnabledBeforeLoad",capture_enabled_before_load);json.field("loadCommitMatched",load_commit_matched);json.field("historyFromEpochStartVerified",false);
  json.begin_object("capability");json.field("status",facts.identity_matches?"derived":"unavailable");json.field("source","iOS native build-time callbacks; owner-bound epoch");json.field("validation","physical slot read-back bound + epoch committed + loaded image byte-evidence verified (eta-verify-image); live match snapshot matches epoch identity");json.field("confidence",facts.attested?"high: measured native source in the verified pinned image":"low: physical binding present without verified pinned-image byte evidence");json.field("failClosed",true);json.end_object();
- json.field("epochFirstSequence",epoch_first);json.field("oldestRetainedSequence",first);json.field("transmitFromSequence",transmit_from);json.field("nextSequence",next);json.field("overflowCount",g_combat_overflow_count.load());json.field("sequenceGapBeforeOldest",first>epoch_first);json.field("rejectedCaptureCount",g_combat_rejected_capture_count.load());
+ json.field("epochFirstSequence",epoch_first);json.field("oldestRetainedSequence",first);json.field("transmitFromSequence",transmit_from);json.field("nextSequence",next);json.field("overflowCount",combatEvents().overflow_count.load());json.field("sequenceGapBeforeOldest",first>epoch_first);json.field("rejectedCaptureCount",combatEvents().rejected_capture_count.load());
  json.begin_array("events");bool initial=true;
- for(auto seq=first;seq<next;++seq){const auto& slot=g_combat_event_ring[(seq-1)%kCombatEventRingCapacity];if(slot.published_sequence.load()!=seq){std::snprintf(response,capacity,"{\"ok\":false,\"error\":\"event-slot-sequence-mismatch\"}");return true;}const auto record=slot.record;
+ for(auto seq=first;seq<next;++seq){const auto& slot=combatEvents().event_ring[(seq-1)%kCombatEventRingCapacity];if(slot.published_sequence.load()!=seq){std::snprintf(response,capacity,"{\"ok\":false,\"error\":\"event-slot-sequence-mismatch\"}");return true;}const auto record=slot.record;
   if(record.sequence!=seq||record.generation!=generation||record.state_epoch!=epoch||record.tick>static_cast<std::int32_t>(tick)){std::snprintf(response,capacity,"{\"ok\":false,\"error\":\"event-record-boundary-mismatch\"}");return true;}
   if(!initial)json.append(",");if(!original_codec::append_combat_record(json,record)){std::snprintf(response,capacity,"{\"ok\":false,\"error\":\"original-event-serialization-failed\"}");return true;}initial=false;
  }
@@ -2092,17 +2139,17 @@ char* combat_events_ring_json(std::uint64_t manager,std::uint32_t generation,std
  using namespace eta_partial;
  char* response=static_cast<char*>(std::calloc(capacity,1));if(!response)return nullptr;
  std::size_t used=0;crprobe::original_event_codec::JsonWriter json(response,capacity,used);
- const bool installed=g_combat_hooks_installed.load(std::memory_order_acquire);
- const bool identity_matches=installed&&g_combat_epoch_active.load(std::memory_order_acquire)&&
-   reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())==manager&&
-   g_combat_generation.load()==generation&&g_combat_state_epoch.load()==epoch;
- const std::uint64_t next=g_combat_next_sequence.load(std::memory_order_acquire);
- const std::uint64_t epoch_first=identity_matches?g_combat_epoch_first_sequence.load(std::memory_order_acquire):next;
+ const bool installed=::crprobe::replay::combat_gate(g_combat_hooks_installed.load(std::memory_order_acquire));
+ const bool identity_matches=installed&&combatEvents().epoch_active.load(std::memory_order_acquire)&&
+   reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())==manager&&
+   combatEvents().generation.load()==generation&&combatEvents().state_epoch.load()==epoch;
+ const std::uint64_t next=combatEvents().next_sequence.load(std::memory_order_acquire);
+ const std::uint64_t epoch_first=identity_matches?combatEvents().epoch_first_sequence.load(std::memory_order_acquire):next;
  const std::uint64_t retained=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
  const std::uint64_t transmit_from=localstate::session_event_transmit_from(
    localstate::session_event_delta_capture(),0,generation,epoch,retained,next);
- const std::uint64_t overflow=identity_matches?g_combat_overflow_count.load(std::memory_order_acquire):0;
- const std::uint64_t rejected=identity_matches?g_combat_rejected_capture_count.load(std::memory_order_acquire):0;
+ const std::uint64_t overflow=identity_matches?combatEvents().overflow_count.load(std::memory_order_acquire):0;
+ const std::uint64_t rejected=identity_matches?combatEvents().rejected_capture_count.load(std::memory_order_acquire):0;
  json.begin_object();
  json.field("ok",true);
  json.field("schema","native-combat-events.v1");
@@ -2110,7 +2157,7 @@ char* combat_events_ring_json(std::uint64_t manager,std::uint32_t generation,std
  json.field("stateEpoch",static_cast<long long>(epoch));
  json.field("observationTick",static_cast<long long>(observation_tick));
  json.field("capacity",static_cast<long long>(kCombatEventRingCapacity));
- json.field("hookSetAttested",g_combat_hooks_attested.load(std::memory_order_acquire));
+ json.field("hookSetAttested",::crprobe::replay::combat_gate(g_combat_hooks_attested.load(std::memory_order_acquire)));
  json.field("hookSetInstalled",installed);
  json.begin_object("capability");
  json.field("status",identity_matches?"derived":"unavailable");
@@ -2130,7 +2177,7 @@ char* combat_events_ring_json(std::uint64_t manager,std::uint32_t generation,std
  json.begin_array("events");
  if(identity_matches){
   for(std::uint64_t sequence=transmit_from;sequence<next;++sequence){
-   const auto& slot=g_combat_event_ring[(sequence-1)%kCombatEventRingCapacity];
+   const auto& slot=combatEvents().event_ring[(sequence-1)%kCombatEventRingCapacity];
    if(slot.published_sequence.load(std::memory_order_acquire)!=sequence){std::free(response);return nullptr;}
    const auto record=slot.record;
    if(record.sequence!=sequence||record.generation!=generation||record.state_epoch!=epoch||
@@ -2149,9 +2196,9 @@ char* combat_events_ring_json(std::uint64_t manager,std::uint32_t generation,std
 
 bool eta_atomic_boundary(std::uint64_t manager,std::uint32_t generation,std::uint32_t epoch,std::int32_t* tick,std::uint64_t* sequence){
  using namespace eta_partial;
- if(!tick||!sequence||!locally_bound||!load_commit_matched||!g_combat_hooks_enabled.load()||!g_combat_epoch_active.load()||manager!=reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())||generation!=g_combat_generation.load()||epoch!=g_combat_state_epoch.load())return false;
+ if(!tick||!sequence||!locally_bound||!::crprobe::replay::combat_gate(load_commit_matched)||!::crprobe::replay::combat_gate(g_combat_hooks_enabled.load())||!combatEvents().epoch_active.load()||manager!=reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())||generation!=combatEvents().generation.load()||epoch!=combatEvents().state_epoch.load())return false;
  std::uint64_t value=0;const char* reason="";if(!read_field(manager,"kManagerTickFieldOffset",4,&value,&reason))return false;
- *tick=static_cast<std::int32_t>(value);*sequence=g_combat_next_sequence.load(std::memory_order_acquire);return true;
+ *tick=static_cast<std::int32_t>(value);*sequence=combatEvents().next_sequence.load(std::memory_order_acquire);return true;
 }
 
 namespace {
@@ -2176,10 +2223,10 @@ bool eta_atomic_combat_record(std::uint64_t manager,std::uint32_t generation,std
  std::int32_t tick=-1;std::uint64_t next=0;
  if(!eta_atomic_boundary(manager,generation,epoch,&tick,&next))return false;
  if(tick!=observation_tick||next!=before_sequence)return false;
- const std::uint64_t epoch_first=g_combat_epoch_first_sequence.load(std::memory_order_acquire);
+ const std::uint64_t epoch_first=combatEvents().epoch_first_sequence.load(std::memory_order_acquire);
  const std::uint64_t oldest=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
  if(oldest==0||sequence<oldest||sequence>=next)return false;
- CombatRingSlot &slot=g_combat_event_ring[(sequence-1)%kCombatEventRingCapacity];
+ CombatRingSlot &slot=combatEvents().event_ring[(sequence-1)%kCombatEventRingCapacity];
  if(slot.published_sequence.load(std::memory_order_acquire)!=sequence)return false;
  const CombatRawRecord record=slot.record;
  if(slot.published_sequence.load(std::memory_order_acquire)!=sequence)return false;
@@ -2230,7 +2277,7 @@ char* eta_atomic_event_json(std::uint64_t manager,std::uint32_t generation,std::
  std::int32_t tick=-1;std::uint64_t next=0;
  if(!eta_atomic_boundary(manager,generation,epoch,&tick,&next)||tick!=observation_tick||next!=before_sequence)return nullptr;
  char* response=static_cast<char*>(std::calloc(capacity,1));if(!response)return nullptr;std::size_t used=0;crprobe::original_event_codec::JsonWriter json(response,capacity,used);
- const auto epoch_first=g_combat_epoch_first_sequence.load();const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
+ const auto epoch_first=combatEvents().epoch_first_sequence.load();const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
  // combat_event_telemetry.inc:1596-1604 / local_event_delta.inc:10-18. Ring 0 of
  // the one LocalSession delta; with no installed scope the helper returns the
  // retained oldest, which is the Android #else body this port used to compile.
@@ -2243,9 +2290,9 @@ char* eta_atomic_event_json(std::uint64_t manager,std::uint32_t generation,std::
  AtomicCombatFacts facts{};combat_facts_from_state(manager,generation,epoch,&facts);
  json.field("hookSetInstalled",facts.installed);json.field("hookSetAttested",facts.attested);json.field("complete",facts.complete);
  json.begin_object("capability");json.field("status",facts.identity_matches?"derived":"unavailable");json.field("source","iOS native build-time callbacks; owner-bound epoch, same-collect boundary");json.field("validation","physical slot read-back bound + epoch committed + loaded image byte-evidence verified (eta-verify-image); manager/generation/stateEpoch/tick/nextSequence stable across one collect");json.field("confidence",facts.attested?"high: measured native source in the verified pinned image":"low: physical binding present without verified pinned-image byte evidence");json.field("failClosed",true);json.end_object();
- json.field("epochFirstSequence",epoch_first);json.field("oldestRetainedSequence",first);json.field("transmitFromSequence",transmit_from);json.field("nextSequence",next);json.field("overflowCount",g_combat_overflow_count.load());json.field("sequenceGapBeforeOldest",first>epoch_first);json.field("rejectedCaptureCount",g_combat_rejected_capture_count.load());
+ json.field("epochFirstSequence",epoch_first);json.field("oldestRetainedSequence",first);json.field("transmitFromSequence",transmit_from);json.field("nextSequence",next);json.field("overflowCount",combatEvents().overflow_count.load());json.field("sequenceGapBeforeOldest",first>epoch_first);json.field("rejectedCaptureCount",combatEvents().rejected_capture_count.load());
  json.begin_array("events");bool initial=true;
- for(auto seq=transmit_from;seq<next;++seq){const auto& slot=g_combat_event_ring[(seq-1)%kCombatEventRingCapacity];if(slot.published_sequence.load(std::memory_order_acquire)!=seq){std::free(response);return nullptr;}const auto record=slot.record;
+ for(auto seq=transmit_from;seq<next;++seq){const auto& slot=combatEvents().event_ring[(seq-1)%kCombatEventRingCapacity];if(slot.published_sequence.load(std::memory_order_acquire)!=seq){std::free(response);return nullptr;}const auto record=slot.record;
   if(record.sequence!=seq||record.generation!=generation||record.state_epoch!=epoch||record.tick>observation_tick){std::free(response);return nullptr;}
   if(!initial)json.append(",");if(!original_codec::append_combat_record(json,record)){std::free(response);return nullptr;}initial=false;
  }
@@ -2269,7 +2316,7 @@ bool eta_combat_command(const char* command,char* response,std::size_t capacity)
  std::size_t used=0;JsonWriter json(response,capacity,used);
  if(!std::strcmp(command,"eta-combat-arm")){
   MatchState state{};if(!engine_match_state(&state)||state.fixture)return false;
-  const bool same_epoch=g_combat_epoch_active.load()&&state.manager==reinterpret_cast<std::uint64_t>(g_combat_game_manager.load())&&state.generation==g_combat_generation.load()&&state.state_epoch==g_combat_state_epoch.load();
+  const bool same_epoch=combatEvents().epoch_active.load()&&state.manager==reinterpret_cast<std::uint64_t>(combatEvents().game_manager.load())&&state.generation==combatEvents().generation.load()&&state.state_epoch==combatEvents().state_epoch.load();
   if(!same_epoch&&!eta_begin_owned_epoch(state,false,response,capacity))return true;
  }
 
@@ -2277,12 +2324,12 @@ bool eta_combat_command(const char* command,char* response,std::size_t capacity)
  json.begin_array("lifecycleCalls");for(auto& c:lifecycle_calls)json.element(c.load());json.end_array();
  json.begin_object("impactOutcomeCounts");json.field("nativeReturnRejected",impact_outcomes[0].load());json.field("nativeAcceptedCaptureUnavailable",impact_outcomes[1].load());json.field("nativeAcceptedNotPublished",impact_outcomes[2].load());json.field("published",impact_outcomes[3].load());json.end_object();json.field("impactSampleLimit",8);json.field("impactCallsTotal",lifecycle_calls[1].load());
  json.begin_array("impactProbeSamples");for(unsigned i=0;i<8&&i<impact_probe_count.load();++i){const auto& p=impact_probes[i];json.element_object();json.field("classRva",p.vptr>=image_base?p.vptr-image_base:0);json.field("rawNativeId",p.id);json.field("exactProjectile",p.exact);json.field("preCaptureAccepted",p.capture);json.field("projectileMember",p.projectileMember);json.field("targetMember",p.targetMember);json.field("nativeResult",p.result);json.field("preCount",p.preCount);json.field("postCount",p.postCount);json.end_object();}json.end_array();
- json.field("generation",g_combat_generation.load());json.field("stateEpoch",g_combat_state_epoch.load());json.field("epochActive",g_combat_epoch_active.load());json.field("callbacks",callback_count.load());json.field("rejected",g_combat_rejected_capture_count.load());json.field("overflow",g_combat_overflow_count.load());
+ json.field("generation",combatEvents().generation.load());json.field("stateEpoch",combatEvents().state_epoch.load());json.field("epochActive",combatEvents().epoch_active.load());json.field("callbacks",callback_count.load());json.field("rejected",combatEvents().rejected_capture_count.load());json.field("overflow",combatEvents().overflow_count.load());
  json.begin_array("events");
- const auto next=g_combat_next_sequence.load(std::memory_order_acquire);
- const auto epoch_first=g_combat_epoch_first_sequence.load();
+ const auto next=combatEvents().next_sequence.load(std::memory_order_acquire);
+ const auto epoch_first=combatEvents().epoch_first_sequence.load();
  const auto first=next>epoch_first+kCombatEventRingCapacity?next-kCombatEventRingCapacity:epoch_first;
- for(auto seq=first;seq<next;++seq){auto& s=g_combat_event_ring[(seq-1)%kCombatEventRingCapacity];if(s.published_sequence.load()!=seq)continue;const auto& r=s.record;
+ for(auto seq=first;seq<next;++seq){auto& s=combatEvents().event_ring[(seq-1)%kCombatEventRingCapacity];if(s.published_sequence.load()!=seq)continue;const auto& r=s.record;
   json.element_object();json.field("deploymentValidated",r.deployment.validated);json.field("deploymentSequence",r.deployment.deployment_sequence);json.field("deploymentOwner",r.deployment.owner);json.field("playedCardGlobalId",r.deployment.played_card_global_id);json.field("effectiveCardGlobalId",r.deployment.effective_card_global_id);json.field("cardParameter",r.deployment.card_parameter);json.field("deckSlot",r.deployment.deck_slot);json.field("cost",r.deployment.cost);json.field("formCode",r.deployment.form_code);json.field("consumeTick",r.deployment.consumed_tick);json.field("projectileNativeId",r.projectile.native_object_id);json.field("projectileValidated",r.projectile.validated);json.field("routeSourceBefore",r.route_source_before.native_object_id);json.field("routeTargetBefore",r.route_target_before.native_object_id);json.field("routeSourceAfter",r.route_source_after.native_object_id);json.field("routeTargetAfter",r.route_target_after.native_object_id);json.field("terminalReason",static_cast<unsigned>(r.terminal_reason));json.field("callerOffset",r.caller_offset);json.field("sequence",r.sequence);json.field("kind",static_cast<unsigned>(r.kind));json.field("tick",r.tick);json.field("targetValidated",r.target.validated);json.field("targetNativeId",r.target.native_object_id);json.field("targetOwner",r.target.owner);json.field("targetKind",r.target.object_kind);json.field("targetVisibilityValidated",r.target.visibility_validated);json.field("targetInvisibleCount",r.target.invisible_count);json.field("immediateSourceValidated",r.immediate_source.validated);json.field("immediateSourceNativeId",r.immediate_source.native_object_id);json.field("sourceValidated",r.source.validated);json.field("sourceNativeId",r.source.native_object_id);json.field("preHp",r.pre_hp);json.field("postHp",r.post_hp);json.field("preShield",r.pre_builtin_shield);json.field("postShield",r.post_builtin_shield);json.field("requested",r.requested_amount);json.field("actual",r.actual_amount);json.field("lethal",r.lethal);json.field("causeSequence",r.cause_sequence);json.end_object();
  }
  json.end_array();json.end_object();if(!json.good())std::snprintf(response,capacity,"{\"ok\":false,\"error\":\"diagnostic-response-capacity-exceeded\",\"aiInputAccepted\":false}");return true;
@@ -2292,7 +2339,7 @@ bool eta_combat_command(const char* command,char* response,std::size_t capacity)
 bool telemetry_combat_object_is_committed(const void *object, bool *vector_valid) {
   if (vector_valid) *vector_valid = false;
   if (object == nullptr) return false;
-  void *manager = eta_partial::g_combat_object_manager.load(std::memory_order_acquire);
+  void *manager = eta_partial::combatEvents().object_manager.load(std::memory_order_acquire);
   if (manager == nullptr) return false;
   void **objects = nullptr;
   std::int32_t count = 0;

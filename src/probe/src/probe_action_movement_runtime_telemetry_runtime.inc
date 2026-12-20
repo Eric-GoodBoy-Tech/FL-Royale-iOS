@@ -82,22 +82,22 @@ std::uint64_t action_movement_caller_offset(const void *address, std::uint64_t i
 // boundary in telemetry_observe_capture (probe_observe_telemetry.inc:606),
 // before any action record of that epoch is measured.
 void begin_action_movement_runtime_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_action_ring.begin(generation, state_epoch);
+  observationEvents().action_ring.begin(generation, state_epoch);
 }
 
 // Android 75-77. Android passes CombatCaptureContext; the iOS observation
 // producer has the generation/state_epoch pair, which is the only state the
 // ring reject consumes.
 void reject_action_movement_record(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_action_ring.reject(generation, state_epoch);
+  observationEvents().action_ring.reject(generation, state_epoch);
 }
 
 // Android 79-81. Android's EpochRing::publish(record) is identity-admitted and
 // returns the sequence (0 on a stale epoch); telemetry_ring_publish_record is
 // the iOS port of that entry (probe_epoch_ring_runtime.inc:66-81).
 [[maybe_unused]] std::uint64_t publish_action_movement_record(TelemetryActionEvent record) {
-  if (!g_action_ring.identity(record.generation, record.state_epoch)) return 0;
-  const std::uint64_t sequence = telemetry_ring_publish_record(g_action_ring, record.generation, record.state_epoch, record);
+  if (!observationEvents().action_ring.identity(record.generation, record.state_epoch)) return 0;
+  const std::uint64_t sequence = telemetry_ring_publish_record(observationEvents().action_ring, record.generation, record.state_epoch, record);
   return sequence;
 }
 

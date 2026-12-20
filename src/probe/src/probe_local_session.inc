@@ -250,6 +250,14 @@ std::uint64_t session_native_epoch() {
   return g_session.native_epoch;
 }
 
+bool session_accepts_recorded_command(std::uintptr_t manager, std::uintptr_t world,
+                                     std::uint64_t generation, std::uint32_t epoch) {
+  LockGuard lock;
+  return g_session.running && !g_session.result_shown && g_session.native_manager == manager &&
+         g_session.native_world == world && g_session.generation == generation &&
+         g_session.native_epoch == epoch;
+}
+
 void session_set_running(bool running) {
   LockGuard lock;
   g_session.running = running;
@@ -454,7 +462,7 @@ std::uint64_t session_claim_native_capture(std::uint64_t manager, std::uint64_t 
 // frame, else -1. Even when capture stops, the winner still belongs to the
 // active battle and is delivered once.
 int session_capture_frame(int tick, bool terminal, const std::string &json, int result_code,
-                          std::uint64_t revision, const LocalEventDelta *delta) {
+                          std::uint64_t revision, const LocalEventDelta *delta, TerminalCommit commit) {
   LocalSessionCallbacks callbacks;
   std::uint64_t generation = 0;
   bool stored = false;
@@ -490,6 +498,7 @@ int session_capture_frame(int tick, bool terminal, const std::string &json, int 
   }
   // The callback runs without the session lock. On capture failure publish the
   // winner before waking a waiter that would otherwise see only inactivity.
+  if (commit.publish) commit.publish(commit.context);
   if (callbacks.show_result != nullptr) {
     callbacks.show_result(callbacks.context, generation, result_code);
   }
@@ -607,7 +616,7 @@ void session_clear_frames() {
 // background retry loop and the timeout receipt are the original's.
 ActionReceipt session_submit_action(std::uint64_t generation, int observed, int due, int hand,
                                     int expected_card, int x, int y, bool ability,
-                                    int object_index, int secondary_index) {
+                                    int object_index, int secondary_index, bool relative_to_queue) {
   std::unique_lock<SessionWaitMutex> lock(g_session_wait_mutex);
   ActionReceipt receipt;
   // :48-52: a battle that already produced its terminal frame cancels new
@@ -628,10 +637,19 @@ ActionReceipt session_submit_action(std::uint64_t generation, int observed, int 
     receipt.detail = "inactive battle";
     return receipt;
   }
+  if (relative_to_queue && (due < 1 || due > kLocalMaxDueAhead)) {
+    receipt.json = "{\"ok\":false,\"error\":\"native action delay out of range\"}";
+    receipt.detail = "native action delay out of range";
+    return receipt;
+  }
   auto stored = std::make_shared<LocalAction>();
   stored->generation = generation;
   stored->observed = observed;
-  stored->due = due;
+  if (relative_to_queue) {
+    stored->execute_after = due;
+  } else {
+    stored->due = due;
+  }
   stored->hand = hand;
   stored->expected_card = expected_card;
   stored->x = x;
@@ -678,10 +696,12 @@ std::vector<std::shared_ptr<LocalAction>> session_take_actions() {
 }
 
 // :84-85: publish the receipt into the request the submitter still owns.
-void session_complete_action(const std::shared_ptr<LocalAction> &request, const std::string &result) {
+void session_complete_action(const std::shared_ptr<LocalAction> &request, const std::string &result,
+                             int scheduled_tick) {
   if (!request) return;
   {
     LockGuard lock;
+    if (request->execute_after > 0) request->due = scheduled_tick;
     request->result = result;
     request->complete = true;
   }
@@ -1107,6 +1127,18 @@ __attribute__((visibility("default"))) const char *crprobe_host_local_queue_acti
   thread_local std::string owned_receipt;
   owned_receipt = session_submit_action(generation, observed, due, hand, expected_card, x, y,
                                         ability != 0, object_index, secondary_index)
+                        .json;
+  return owned_receipt.c_str();
+}
+
+// FirstLight yes-delay schedules a rendered AI touch from the native queue tick.
+// The absolute and relative calls use the same generation-owned request mailbox.
+__attribute__((visibility("default"))) const char *crprobe_host_local_queue_action_after(
+    std::uint64_t generation, int observed, int execute_in_ticks, int hand, int expected_card, int x, int y,
+    int ability, int object_index, int secondary_index) {
+  thread_local std::string owned_receipt;
+  owned_receipt = session_submit_action(generation, observed, execute_in_ticks, hand, expected_card, x, y,
+                                        ability != 0, object_index, secondary_index, true)
                         .json;
   return owned_receipt.c_str();
 }

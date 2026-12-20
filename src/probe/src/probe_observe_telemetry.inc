@@ -274,12 +274,18 @@ constexpr std::uint32_t kVisibilityRingCapacity = 4096;
 constexpr std::uint32_t kRemainingRingCapacity = 4096;
 constexpr std::uint32_t kTowerTroopRingCapacity = 256;
 
-TelemetryRing<TelemetryPhaseEvent, kPhaseRingCapacity> g_phase_ring;
-TelemetryRing<TelemetryVisibilityEvent, kVisibilityRingCapacity> g_visibility_ring;
-TelemetryRing<TelemetryCharacterEvent, kCharacterStateRingCapacity> g_character_ring;
-TelemetryRing<TelemetrySpecialEvent, kSpecialMovementRingCapacity> g_special_ring;
-TelemetryRing<TelemetryActionEvent, kActionMovementRingCapacity> g_action_ring;
-TelemetryRing<TelemetryRemainingEvent, kRemainingRingCapacity> g_remaining_ring;
+struct ObservationEvents {
+  TelemetryRing<TelemetryPhaseEvent, kPhaseRingCapacity> phase_ring;
+  TelemetryRing<TelemetryVisibilityEvent, kVisibilityRingCapacity> visibility_ring;
+  TelemetryRing<TelemetryCharacterEvent, kCharacterStateRingCapacity> character_ring;
+  TelemetryRing<TelemetrySpecialEvent, kSpecialMovementRingCapacity> special_ring;
+  TelemetryRing<TelemetryActionEvent, kActionMovementRingCapacity> action_ring;
+  TelemetryRing<TelemetryRemainingEvent, kRemainingRingCapacity> remaining_ring;
+};
+ObservationEvents &observationEvents() {
+  static ::crprobe::replay::WorldLocal<ObservationEvents> worlds;
+  return worlds.get();
+}
 
 std::atomic<bool> g_ring_installed[7] = {};
 std::atomic<bool> g_ring_attested[7] = {};
@@ -489,24 +495,30 @@ struct TelemetryPreviousObject {
   bool area_expire_emitted = false;
 };
 
-TelemetryPreviousObject g_previous_objects[kMaxAtomicObjects];
-std::uint32_t g_previous_object_count = 0;
-// N-7: the observation thread writes these, the build-time entry caves read
-// them on engine threads.  Plain uint64_t was a data race (UB); atomics make
-// the read/write ordered without changing the first-frame semantics.
-std::atomic<std::uint64_t> g_previous_generation{0};
-std::atomic<std::uint64_t> g_previous_state_epoch{0};
-std::int32_t g_previous_elixir[2] = {0, 0};
-bool g_previous_elixir_ok[2] = {false, false};
+struct PreviousObservation {
+  TelemetryPreviousObject previous_objects[kMaxAtomicObjects];
+  std::uint32_t previous_object_count = 0;
+  // N-7: the observation thread writes these, the build-time entry caves read
+  // them on engine threads.  Plain uint64_t was a data race (UB); atomics make
+  // the read/write ordered without changing the first-frame semantics.
+  std::atomic<std::uint64_t> previous_generation{0};
+  std::atomic<std::uint64_t> previous_state_epoch{0};
+  std::int32_t previous_elixir[2] = {0, 0};
+  bool previous_elixir_ok[2] = {false, false};
+};
+PreviousObservation &previousObservation() {
+  static ::crprobe::replay::WorldLocal<PreviousObservation> worlds;
+  return worlds.get();
+}
 
 TelemetryPreviousObject *telemetry_previous_for(std::int32_t native_id) {
-  for (std::uint32_t index = 0; index < g_previous_object_count; ++index) {
-    if (g_previous_objects[index].used && g_previous_objects[index].native_object_id == native_id) {
-      return &g_previous_objects[index];
+  for (std::uint32_t index = 0; index < previousObservation().previous_object_count; ++index) {
+    if (previousObservation().previous_objects[index].used && previousObservation().previous_objects[index].native_object_id == native_id) {
+      return &previousObservation().previous_objects[index];
     }
   }
-  if (g_previous_object_count >= kMaxAtomicObjects) return nullptr;
-  TelemetryPreviousObject *entry = &g_previous_objects[g_previous_object_count++];
+  if (previousObservation().previous_object_count >= kMaxAtomicObjects) return nullptr;
+  TelemetryPreviousObject *entry = &previousObservation().previous_objects[previousObservation().previous_object_count++];
   *entry = TelemetryPreviousObject{};
   entry->used = true;
   entry->native_object_id = native_id;
@@ -654,20 +666,20 @@ void telemetry_observe_capture(const Capture &capture) {
   // Cold lifecycle boundary: each module owns its epoch begin (Android
   // commit/begin rows). The tower snapshot cache is cleared only on a real
   // epoch change so a mid-epoch observation never erases measured state.
-  if (!g_phase_ring.identity(generation, state_epoch)) begin_phase_runtime_epoch(generation, state_epoch);
-  if (!g_visibility_ring.identity(generation, state_epoch)) visibility_refresh_epoch(generation, state_epoch);
-  if (!g_character_ring.identity(generation, state_epoch)) begin_character_state_runtime_epoch(generation, state_epoch);
-  if (!g_special_ring.identity(generation, state_epoch)) begin_special_movement_runtime_epoch(generation, state_epoch);
-  if (!g_action_ring.identity(generation, state_epoch)) begin_action_movement_runtime_epoch(generation, state_epoch);
+  if (!observationEvents().phase_ring.identity(generation, state_epoch)) begin_phase_runtime_epoch(generation, state_epoch);
+  if (!observationEvents().visibility_ring.identity(generation, state_epoch)) visibility_refresh_epoch(generation, state_epoch);
+  if (!observationEvents().character_ring.identity(generation, state_epoch)) begin_character_state_runtime_epoch(generation, state_epoch);
+  if (!observationEvents().special_ring.identity(generation, state_epoch)) begin_special_movement_runtime_epoch(generation, state_epoch);
+  if (!observationEvents().action_ring.identity(generation, state_epoch)) begin_action_movement_runtime_epoch(generation, state_epoch);
   remaining_refresh_epoch(generation, state_epoch);
-  if (g_previous_generation.load(std::memory_order_acquire) != generation ||
-      g_previous_state_epoch.load(std::memory_order_acquire) != state_epoch) {
+  if (previousObservation().previous_generation.load(std::memory_order_acquire) != generation ||
+      previousObservation().previous_state_epoch.load(std::memory_order_acquire) != state_epoch) {
     // Tower epoch is initialized by the actual pre-load/promote producer.
-    g_previous_generation.store(generation, std::memory_order_release);
-    g_previous_state_epoch.store(state_epoch, std::memory_order_release);
-    g_previous_object_count = 0;
-    g_previous_elixir_ok[0] = false;
-    g_previous_elixir_ok[1] = false;
+    previousObservation().previous_generation.store(generation, std::memory_order_release);
+    previousObservation().previous_state_epoch.store(state_epoch, std::memory_order_release);
+    previousObservation().previous_object_count = 0;
+    previousObservation().previous_elixir_ok[0] = false;
+    previousObservation().previous_elixir_ok[1] = false;
   }
   for (std::uint32_t index = 0; index < capture.count; ++index) {
     const ObjectView &object = capture.objects[index];
@@ -786,7 +798,7 @@ void telemetry_observe_capture(const Capture &capture) {
           telemetry_append_phase(capture, object, 7, hook, *previous, 0, false,
                                  kEntryPhaseTargetSet);
           emitted = true;
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
       if (!emitted && stage != previous->attack_stage &&
           (phase_attack_execute_hook(object, *previous) ||
@@ -800,7 +812,7 @@ void telemetry_observe_capture(const Capture &capture) {
         if (telemetry_anchor_value(kPhaseHookAnchors[kind], &hook)) {
           telemetry_append_phase(capture, object, kind, hook, *previous, 0, false, caller_row);
           emitted = true;
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
       if (!emitted) {
         std::uint32_t buff_gid = 0;
@@ -810,7 +822,7 @@ void telemetry_observe_capture(const Capture &capture) {
           telemetry_append_phase(capture, object, 2, hook, *previous, buff_gid, true,
                                  kEntryPhaseBuffAdded);
           emitted = true;
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
       if (!emitted && phase_movement_delta_hook(object, *previous)) {
         std::uint64_t hook = 0;
@@ -818,7 +830,7 @@ void telemetry_observe_capture(const Capture &capture) {
           telemetry_append_phase(capture, object, 6, hook, *previous, 0, false,
                                  kEntryPhaseMovementDelta);
           emitted = true;
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
       bool classic_charge_ready = false;
       const bool classic_candidate = phase_action_dispatch_hook(object, *previous, &classic_charge_ready);
@@ -838,14 +850,14 @@ void telemetry_observe_capture(const Capture &capture) {
           record.success = true;
           (void)publish_phase_record(record.generation, record.state_epoch, record);
           emitted = true;
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
       if (!emitted && phase_movement_scale_hook(object, *previous, nullptr)) {
         std::uint64_t hook = 0;
         if (telemetry_anchor_value("kCanonicalPhaseDeployScaleHook", &hook)) {
           telemetry_append_phase(capture, object, 9, hook, *previous, 0, false,
                                  kEntryPhaseMovementScale);
-        } else g_phase_ring.reject(generation, state_epoch);
+        } else observationEvents().phase_ring.reject(generation, state_epoch);
       }
     }
 
@@ -1151,8 +1163,8 @@ void telemetry_observe_capture(const Capture &capture) {
   }
   // Resource edges are player-level, measured on the same capture boundary.
   for (int owner = 0; owner < 2; ++owner) {
-    if (g_previous_elixir_ok[owner]) {
-      const std::int32_t before = g_previous_elixir[owner];
+    if (previousObservation().previous_elixir_ok[owner]) {
+      const std::int32_t before = previousObservation().previous_elixir[owner];
       const std::int32_t after = capture.player_elixir_raw[owner];
       const std::int32_t delta = after - before;
       if (delta > 0 && delta % 10000 == 0) {
@@ -1212,15 +1224,15 @@ void telemetry_observe_capture(const Capture &capture) {
         }
       }
     }
-    g_previous_elixir[owner] = capture.player_elixir_raw[owner];
-    g_previous_elixir_ok[owner] = true;
+    previousObservation().previous_elixir[owner] = capture.player_elixir_raw[owner];
+    previousObservation().previous_elixir_ok[owner] = true;
   }
   // Areas that disappeared between the two captures are a measured expire
   // edge. The native shared-remove observer owns despawn/expire while it is
   // bound (B05/E16); these two lanes are the fallback.
   const bool remaining_native_lifecycle = remaining_native_lifecycle_bound();
-  for (std::uint32_t index = 0; !remaining_native_lifecycle && index < g_previous_object_count; ++index) {
-    const TelemetryPreviousObject &previous = g_previous_objects[index];
+  for (std::uint32_t index = 0; !remaining_native_lifecycle && index < previousObservation().previous_object_count; ++index) {
+    const TelemetryPreviousObject &previous = previousObservation().previous_objects[index];
     if (!previous.used || !previous.object_kind_known || previous.object_kind != 3 ||
         previous.area_expire_emitted) continue;
     bool still_present = false;
@@ -1231,7 +1243,7 @@ void telemetry_observe_capture(const Capture &capture) {
       }
     }
     if (still_present) continue;
-    g_previous_objects[index].area_expire_emitted = true;
+    previousObservation().previous_objects[index].area_expire_emitted = true;
     remaining_area_eligibility_cache_invalidate(generation, state_epoch,
                                                static_cast<std::uint32_t>(previous.native_object_id));
     std::uint64_t hook = 0, vtable = 0;
@@ -1251,8 +1263,8 @@ void telemetry_observe_capture(const Capture &capture) {
   }
   // Non-area committed lifetimes: a previous object absent from this capture
   // is the measured despawn edge (Android remaining_runtime_note_confirmed_remove).
-  for (std::uint32_t index = 0; !remaining_native_lifecycle && index < g_previous_object_count; ++index) {
-    TelemetryPreviousObject &previous = g_previous_objects[index];
+  for (std::uint32_t index = 0; !remaining_native_lifecycle && index < previousObservation().previous_object_count; ++index) {
+    TelemetryPreviousObject &previous = previousObservation().previous_objects[index];
     if (!previous.used || !previous.object_kind_known || previous.object_kind == 3 || previous.area_expire_emitted) {
       continue;
     }
@@ -1461,10 +1473,10 @@ bool write_phase_envelope(JsonWriter &json, const TelemetryRingSpec &spec, const
   const std::uint64_t generation = static_cast<std::uint64_t>(capture.generation);
   const std::uint64_t state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
   const std::int32_t observation_tick = static_cast<std::int32_t>(capture.tick);
-  const bool identity = g_phase_ring.identity(generation, state_epoch);
-  const std::uint64_t next = g_phase_ring.next_sequence.load(std::memory_order_acquire);
+  const bool identity = observationEvents().phase_ring.identity(generation, state_epoch);
+  const std::uint64_t next = observationEvents().phase_ring.next_sequence.load(std::memory_order_acquire);
   const std::uint64_t epoch_first =
-      identity ? g_phase_ring.epoch_first.load(std::memory_order_acquire) : next;
+      identity ? observationEvents().phase_ring.epoch_first.load(std::memory_order_acquire) : next;
   const std::uint64_t retained_oldest =
       next > epoch_first + kPhaseRingCapacity ? next - kPhaseRingCapacity : epoch_first;
   // Android :968-973 / local_event_delta.inc:10-18. Ring 1 of the one LocalSession
@@ -1472,8 +1484,8 @@ bool write_phase_envelope(JsonWriter &json, const TelemetryRingSpec &spec, const
   // Android #else body), with a scope it advances generation/epoch/next once.
   const std::uint64_t transmit_from = localstate::session_event_transmit_from(
       localstate::session_event_delta_capture(), 1, generation, state_epoch, retained_oldest, next);
-  const std::uint64_t overflow = identity ? g_phase_ring.overflow.load(std::memory_order_acquire) : 0;
-  const std::uint64_t rejected = identity ? g_phase_ring.rejected.load(std::memory_order_acquire) : 0;
+  const std::uint64_t overflow = identity ? observationEvents().phase_ring.overflow.load(std::memory_order_acquire) : 0;
+  const std::uint64_t rejected = identity ? observationEvents().phase_ring.rejected.load(std::memory_order_acquire) : 0;
   const bool complete = installed && identity && rejected == 0;
   // Android :1006-1017 aborts the whole append (returns false) when a slot no
   // longer carries the published sequence/identity/tick. The caller turns that
@@ -1482,7 +1494,7 @@ bool write_phase_envelope(JsonWriter &json, const TelemetryRingSpec &spec, const
   if (identity) {
     for (std::uint64_t sequence = transmit_from; sequence < next; ++sequence) {
       TelemetryPhaseEvent probe;
-      if (!telemetry_ring_read(g_phase_ring, sequence, generation, state_epoch, observation_tick, &probe)) {
+      if (!telemetry_ring_read(observationEvents().phase_ring, sequence, generation, state_epoch, observation_tick, &probe)) {
         window_valid = false;
         break;
       }
@@ -1513,7 +1525,7 @@ bool write_phase_envelope(JsonWriter &json, const TelemetryRingSpec &spec, const
   if (window_valid && identity) {
     for (std::uint64_t sequence = transmit_from; sequence < next; ++sequence) {
       TelemetryPhaseEvent record;
-      if (!telemetry_ring_read(g_phase_ring, sequence, generation, state_epoch, observation_tick, &record) ||
+      if (!telemetry_ring_read(observationEvents().phase_ring, sequence, generation, state_epoch, observation_tick, &record) ||
           (sequence != transmit_from && !json.append(",")) ||
           !append_phase_record(json, record)) {
         truncated_event = true;
@@ -1568,20 +1580,20 @@ bool write_visibility_envelope(JsonWriter &json, const TelemetryRingSpec &spec, 
   visibility_refresh_epoch(generation, state_epoch);
   const bool installed = telemetry_ring_installed(spec);
   const bool attested = telemetry_ring_attested(spec);
-  const bool identity = g_visibility_ring.identity(generation, state_epoch);
-  const std::uint64_t next = g_visibility_ring.next_sequence.load(std::memory_order_acquire);
+  const bool identity = observationEvents().visibility_ring.identity(generation, state_epoch);
+  const std::uint64_t next = observationEvents().visibility_ring.next_sequence.load(std::memory_order_acquire);
   // Android :374-376: a mismatched observation reports the current cursor as
   // both the epoch first and the retained boundary.
   const std::uint64_t epoch_first =
-      identity ? g_visibility_ring.epoch_first.load(std::memory_order_acquire) : next;
+      identity ? observationEvents().visibility_ring.epoch_first.load(std::memory_order_acquire) : next;
   const std::uint64_t retained_oldest =
       next > epoch_first + kVisibilityRingCapacity ? next - kVisibilityRingCapacity : epoch_first;
   // Android :377-383 / local_event_delta.inc:10-18. Ring 2 of the one LocalSession
   // delta; the retained oldest when no capture scope is installed.
   const std::uint64_t transmit_from = localstate::session_event_transmit_from(
       localstate::session_event_delta_capture(), 2, generation, state_epoch, retained_oldest, next);
-  const std::uint64_t overflow = identity ? g_visibility_ring.overflow.load(std::memory_order_acquire) : 0;
-  const std::uint64_t rejected = identity ? g_visibility_ring.rejected.load(std::memory_order_acquire) : 0;
+  const std::uint64_t overflow = identity ? observationEvents().visibility_ring.overflow.load(std::memory_order_acquire) : 0;
+  const std::uint64_t rejected = identity ? observationEvents().visibility_ring.rejected.load(std::memory_order_acquire) : 0;
   // Android :427/:432 re-checks slot.published_sequence on both sides of the
   // slot copy and rejects any record whose sequence/generation/state_epoch/tick
   // does not match the requested observation. collect() is the only publisher
@@ -1593,8 +1605,8 @@ bool write_visibility_envelope(JsonWriter &json, const TelemetryRingSpec &spec, 
   if (identity) {
     for (std::uint64_t sequence = transmit_from; sequence < next && window_valid; ++sequence) {
       const std::uint32_t index = static_cast<std::uint32_t>((sequence - 1) % kVisibilityRingCapacity);
-      const std::atomic<std::uint64_t> &published = g_visibility_ring.published_sequence[index];
-      const TelemetryVisibilityEvent &record = g_visibility_ring.records[index];
+      const std::atomic<std::uint64_t> &published = observationEvents().visibility_ring.published_sequence[index];
+      const TelemetryVisibilityEvent &record = observationEvents().visibility_ring.records[index];
       window_valid = published.load(std::memory_order_acquire) == sequence && record.sequence == sequence &&
                      record.generation == generation && record.state_epoch == state_epoch &&
                      record.tick <= capture.tick && published.load(std::memory_order_acquire) == sequence;
@@ -1628,7 +1640,7 @@ bool write_visibility_envelope(JsonWriter &json, const TelemetryRingSpec &spec, 
   json.begin_array("events");
   if (identity && window_valid) {
     for (std::uint64_t sequence = transmit_from; sequence < next; ++sequence) {
-      const TelemetryVisibilityEvent &record = g_visibility_ring.records[(sequence - 1) % kVisibilityRingCapacity];
+      const TelemetryVisibilityEvent &record = observationEvents().visibility_ring.records[(sequence - 1) % kVisibilityRingCapacity];
       write_visibility_event(json, record);
     }
   }
@@ -1643,7 +1655,7 @@ bool write_character_envelope(JsonWriter &json, const TelemetryRingSpec &spec, c
   const std::uint64_t generation = static_cast<std::uint64_t>(capture.generation);
   const std::uint64_t state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
   const std::int32_t observation_tick = static_cast<std::int32_t>(capture.tick);
-  const TelemetryRingSnapshot state = telemetry_ring_snapshot(g_character_ring, generation, state_epoch);
+  const TelemetryRingSnapshot state = telemetry_ring_snapshot(observationEvents().character_ring, generation, state_epoch);
   // Android event_ring_json.h:43-62 aborts the whole append when a slot no
   // longer carries the published sequence/identity/tick or a record violates
   // the reportable-transition invariants. Return false so the caller replaces
@@ -1651,7 +1663,7 @@ bool write_character_envelope(JsonWriter &json, const TelemetryRingSpec &spec, c
   if (state.identity) {
     for (std::uint64_t sequence = state.oldest; sequence < state.next; ++sequence) {
       TelemetryCharacterEvent record;
-      if (!telemetry_ring_read(g_character_ring, sequence, generation, state_epoch, observation_tick, &record) ||
+      if (!telemetry_ring_read(observationEvents().character_ring, sequence, generation, state_epoch, observation_tick, &record) ||
           record.previous_state == record.committed_state || record.requested_state != record.committed_state ||
           !character_state_card_is_allowlisted(record.before.card_id)) {
         return false;
@@ -1660,7 +1672,7 @@ bool write_character_envelope(JsonWriter &json, const TelemetryRingSpec &spec, c
   }
   const EventRingDescriptor descriptor{spec.schema, spec.capability_source, spec.capability_validation};
   return append_epoch_ring_events(
-             g_character_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
+             observationEvents().character_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
              [](JsonWriter &writer, const TelemetryCharacterEvent &record, bool) {
                write_character_event(writer, record);
                return writer.good();
@@ -1672,14 +1684,14 @@ bool write_character_envelope(JsonWriter &json, const TelemetryRingSpec &spec, c
 // is frozen earlier, but these envelope facts are live here, from the same
 // globals and in the same order as the reference.
 void write_tower_envelope(JsonWriter &json, const TelemetryRingSpec &spec, const Capture &capture) {
-  const std::uint64_t generation = g_tower_troop_runtime_generation.load(std::memory_order_acquire);
-  const std::uint64_t state_epoch = g_tower_troop_runtime_state_epoch.load(std::memory_order_acquire);
+  const std::uint64_t generation = towerEvents().generation.load(std::memory_order_acquire);
+  const std::uint64_t state_epoch = towerEvents().state_epoch.load(std::memory_order_acquire);
   const bool identity = generation == static_cast<std::uint64_t>(capture.generation) &&
                         state_epoch == static_cast<std::uint64_t>(capture.state_epoch);
   const bool attested = g_tower_troop_runtime_hooks_attested.load(std::memory_order_acquire);
   const bool installed = g_tower_troop_runtime_hooks_installed.load(std::memory_order_acquire);
   const std::uint64_t rejected = identity
-                                     ? g_tower_troop_runtime_rejected_count.load(std::memory_order_acquire)
+                                     ? towerEvents().rejected_count.load(std::memory_order_acquire)
                                      : 0;
   json.begin_object();
   json.field("ok", true);
@@ -1712,7 +1724,7 @@ bool write_special_envelope(JsonWriter &json, const TelemetryRingSpec &spec, con
   // probe_observe_atomic.cpp, exactly like the Android append returning false.
   const EventRingDescriptor descriptor{spec.schema, spec.capability_source, spec.capability_validation};
   const bool encoded = append_epoch_ring_events(
-      g_special_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
+      observationEvents().special_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
       [](JsonWriter &writer, const TelemetrySpecialEvent &record, bool) {
         writer.element_object();
         writer.field("sequence", record.sequence);
@@ -1788,14 +1800,14 @@ bool write_action_envelope(JsonWriter &json, const TelemetryRingSpec &spec, cons
   const std::uint64_t generation = static_cast<std::uint64_t>(capture.generation);
   const std::uint64_t state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
   const std::int32_t observation_tick = static_cast<std::int32_t>(capture.tick);
-  const TelemetryRingSnapshot state = telemetry_ring_snapshot(g_action_ring, generation, state_epoch);
+  const TelemetryRingSnapshot state = telemetry_ring_snapshot(observationEvents().action_ring, generation, state_epoch);
   // Android event_ring_json.h:54-58 aborts the whole append when a slot no
   // longer carries the published sequence/identity/tick or a record fails the
   // kind/name gate. Return false; the caller replaces the whole response.
   if (state.identity) {
     for (std::uint64_t sequence = state.oldest; sequence < state.next; ++sequence) {
       TelemetryActionEvent record;
-      if (!telemetry_ring_read(g_action_ring, sequence, generation, state_epoch, observation_tick, &record) ||
+      if (!telemetry_ring_read(observationEvents().action_ring, sequence, generation, state_epoch, observation_tick, &record) ||
           !action_movement_record_reportable(record)) {
         return false;
       }
@@ -1803,7 +1815,7 @@ bool write_action_envelope(JsonWriter &json, const TelemetryRingSpec &spec, cons
   }
   const EventRingDescriptor descriptor{spec.schema, spec.capability_source, spec.capability_validation};
   return append_epoch_ring_events(
-             g_action_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
+             observationEvents().action_ring, descriptor, generation, state_epoch, capture.tick, attested, installed, json,
              [](JsonWriter &writer, const TelemetryActionEvent &record, bool) {
                write_action_event(writer, record);
                return writer.good();
@@ -1839,24 +1851,24 @@ bool write_remaining_envelope_events(JsonWriter &json, const TelemetryRingSpec &
   // fingerprint verifier result, read independently as on Android.
   const bool installed = telemetry_ring_installed(spec);
   const bool attested = g_remaining_attested;
-  const bool identity = g_remaining_ring.identity(generation, state_epoch);
-  const std::uint64_t next = g_remaining_ring.next_sequence.load(std::memory_order_acquire);
+  const bool identity = observationEvents().remaining_ring.identity(generation, state_epoch);
+  const std::uint64_t next = observationEvents().remaining_ring.next_sequence.load(std::memory_order_acquire);
   const std::uint64_t epoch_first =
-      identity ? g_remaining_ring.epoch_first.load(std::memory_order_acquire) : next;
+      identity ? observationEvents().remaining_ring.epoch_first.load(std::memory_order_acquire) : next;
   const std::uint64_t retained_oldest =
       next > epoch_first + kRemainingRingCapacity ? next - kRemainingRingCapacity : epoch_first;
   // Android 2037-2043 / local_event_delta.inc:10-18. Ring 3 of the one LocalSession
   // delta; the retained oldest when no capture scope is installed.
   const std::uint64_t transmit_from = localstate::session_event_transmit_from(
       localstate::session_event_delta_capture(), 3, generation, state_epoch, retained_oldest, next);
-  const std::uint64_t overflow = identity ? g_remaining_ring.overflow.load(std::memory_order_acquire) : 0;
-  const std::uint64_t rejected = identity ? g_remaining_ring.rejected.load(std::memory_order_acquire) : 0;
+  const std::uint64_t overflow = identity ? observationEvents().remaining_ring.overflow.load(std::memory_order_acquire) : 0;
+  const std::uint64_t rejected = identity ? observationEvents().remaining_ring.rejected.load(std::memory_order_acquire) : 0;
   const bool complete = installed && identity && rejected == 0;
   bool window_valid = true;
   if (identity) {
     for (std::uint64_t sequence = transmit_from; sequence < next; ++sequence) {
       TelemetryRemainingEvent probe;
-      if (!telemetry_ring_read(g_remaining_ring, sequence, generation, state_epoch, observation_tick, &probe)) {
+      if (!telemetry_ring_read(observationEvents().remaining_ring, sequence, generation, state_epoch, observation_tick, &probe)) {
         window_valid = false;
         break;
       }
@@ -1888,7 +1900,7 @@ bool write_remaining_envelope_events(JsonWriter &json, const TelemetryRingSpec &
   if (window_valid && identity) {
     for (std::uint64_t sequence = transmit_from; sequence < next; ++sequence) {
       TelemetryRemainingEvent record;
-      if (!telemetry_ring_read(g_remaining_ring, sequence, generation, state_epoch, observation_tick, &record)) {
+      if (!telemetry_ring_read(observationEvents().remaining_ring, sequence, generation, state_epoch, observation_tick, &record)) {
         truncated_event = true;
         break;
       }
@@ -2263,12 +2275,12 @@ bool runtime_telemetry_rings_honest(char *detail, std::size_t detail_size) {
     if (kTelemetryRings[index].emitted) ++emitted;
   }
   const bool pass = installed && attested && emitted == kTelemetryRingCount &&
-                    g_phase_ring.next_sequence >= g_phase_ring.oldest_retained &&
-                    g_visibility_ring.next_sequence >= g_visibility_ring.oldest_retained &&
-                    g_character_ring.next_sequence >= g_character_ring.oldest_retained &&
-                    g_special_ring.next_sequence >= g_special_ring.oldest_retained &&
-                    g_action_ring.next_sequence >= g_action_ring.oldest_retained &&
-                    g_remaining_ring.next_sequence >= g_remaining_ring.oldest_retained;
+                    observationEvents().phase_ring.next_sequence >= observationEvents().phase_ring.oldest_retained &&
+                    observationEvents().visibility_ring.next_sequence >= observationEvents().visibility_ring.oldest_retained &&
+                    observationEvents().character_ring.next_sequence >= observationEvents().character_ring.oldest_retained &&
+                    observationEvents().special_ring.next_sequence >= observationEvents().special_ring.oldest_retained &&
+                    observationEvents().action_ring.next_sequence >= observationEvents().action_ring.oldest_retained &&
+                    observationEvents().remaining_ring.next_sequence >= observationEvents().remaining_ring.oldest_retained;
   // M-3: carrier state is reported here but never gates this check; an
   // unrelated ring stays honest when the carrier is degraded.
   std::snprintf(detail, detail_size,

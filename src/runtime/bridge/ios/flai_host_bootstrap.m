@@ -866,7 +866,7 @@ static BOOL FLHostRenameRequestDispatchable(int64_t activeGeneration,
         PyGILState_STATE gil = PyGILState_Ensure();
         BOOL ok = NO;
         NSString *failure = @"battle pipeline failed";
-        PyObject *flort = NULL, *lease = NULL, *module = NULL, *function = NULL, *args = NULL,
+        PyObject *flort = NULL, *lease = NULL, *abi = NULL, *module = NULL, *function = NULL, *args = NULL,
                  *kwargs = NULL, *result = NULL;
         do {
             flort = PyImport_ImportModule("_flort");
@@ -877,6 +877,12 @@ static BOOL FLHostRenameRequestDispatchable(int64_t activeGeneration,
             const int isCurrent = current != NULL && PyObject_IsTrue(current) == 1;
             Py_XDECREF(current);
             if (!isCurrent) { failure = @"Policy unavailable"; break; }
+            const char *schema = NULL, *binding = NULL, *policyId = NULL;
+            abi = PyObject_CallMethod(flort, "lease_abi", "O", lease);
+            if (abi == NULL || !PyArg_ParseTuple(abi, "ssz", &schema, &binding, &policyId)) {
+                failure = FLHostPythonErrorText(@"policy ABI unavailable");
+                break;
+            }
             FLPlatformRuntime *platform = nil;
             [_condition lock];
             platform = _platform;
@@ -885,7 +891,12 @@ static BOOL FLHostRenameRequestDispatchable(int64_t activeGeneration,
             // The acquired lease is this battle's PolicyLease: java:126 checks
             // it per step, so the recurrent owner retains it until java:121's
             // abortBattle(generation) releases it.
-            [platform beginBattleForGeneration:generation lease:(void *)lease];
+            if (![platform beginBattleForGeneration:generation
+                                             lease:(void *)lease
+                                       bindingJSON:[NSString stringWithUTF8String:binding]]) {
+                failure = @"recurrent state binding unavailable";
+                break;
+            }
             module = PyImport_ImportModule("mobile_fair_app");
             if (module == NULL) { failure = FLHostPythonErrorText(@"mobile_fair_app unavailable"); break; }
             function = PyObject_GetAttrString(module, "run_device_match");
@@ -893,22 +904,20 @@ static BOOL FLHostRenameRequestDispatchable(int64_t activeGeneration,
                 failure = @"run_device_match unavailable";
                 break;
             }
-            NSString *schema = [self schemaJSON];
             NSString *configuration = [self matchConfiguration];
-            if (schema.length == 0 || configuration.length == 0) {
+            if (configuration.length == 0) {
                 failure = @"prepared match configuration unavailable";
                 break;
             }
-            args = Py_BuildValue("(Lss)", (long long)generation, schema.UTF8String,
-                                 configuration.UTF8String);
-            kwargs = PyDict_New();
+            args = Py_BuildValue("(Lss)", (long long)generation, schema, configuration.UTF8String);
+            kwargs = Py_BuildValue("{s:z}", "policy_id", policyId);
+            if (args == NULL || kwargs == NULL) { failure = @"run_device_match arguments unavailable"; break; }
             [_condition lock];
             PyObject *runtimeObject = _runtimeObject;
             PyObject *logObject = _logObject;
             if (runtimeObject != NULL) PyDict_SetItemString(kwargs, "runtime", runtimeObject);
             if (logObject != NULL) PyDict_SetItemString(kwargs, "log", logObject);
             [_condition unlock];
-            if (args == NULL || kwargs == NULL) { failure = @"run_device_match arguments unavailable"; break; }
             result = PyObject_Call(function, args, kwargs);
             if (result == NULL) { failure = FLHostPythonErrorText(@"run_device_match failed"); break; }
             ok = YES;
@@ -918,6 +927,7 @@ static BOOL FLHostRenameRequestDispatchable(int64_t activeGeneration,
         Py_XDECREF(args);
         Py_XDECREF(function);
         Py_XDECREF(module);
+        Py_XDECREF(abi);
         Py_XDECREF(lease);
         Py_XDECREF(flort);
         PyGILState_Release(gil);
@@ -1726,13 +1736,17 @@ char *FLHostRunDeviceMatch(long long generation, const char *schemaJSON, const c
     PyObject *flort = PyImport_ImportModule("_flort");
     if (flort == NULL) { PyErr_Print(); return NULL; }
     PyObject *lease = PyObject_CallMethod(flort, "acquire", NULL);
+    PyObject *abi = lease != NULL ? PyObject_CallMethod(flort, "lease_abi", "O", lease) : NULL;
     Py_DECREF(flort);
-    if (lease == NULL || platform == nil) {
+    const char *binding = NULL, *policyId = NULL;
+    if (abi == NULL || !PyArg_ParseTuple(abi, "ssz", &schemaJSON, &binding, &policyId) ||
+        ![platform beginBattleForGeneration:generation lease:(void *)lease
+                               bindingJSON:[NSString stringWithUTF8String:binding]]) {
+        Py_XDECREF(abi);
         Py_XDECREF(lease);
         if (PyErr_Occurred()) PyErr_Print();
         return NULL;
     }
-    [platform beginBattleForGeneration:generation lease:(void *)lease];
 
     char *text = NULL;
     PyObject *module = PyImport_ImportModule("mobile_fair_app");
@@ -1743,7 +1757,7 @@ char *FLHostRunDeviceMatch(long long generation, const char *schemaJSON, const c
     PyObject *result = NULL;
     if (function != NULL) {
         args = Py_BuildValue("(Lss)", generation, schemaJSON, matchJSON);
-        kwargs = PyDict_New();
+        kwargs = Py_BuildValue("{s:z}", "policy_id", policyId);
         if (args != NULL && kwargs != NULL) {
             PyDict_SetItemString(kwargs, "runtime", runtime);
             PyDict_SetItemString(kwargs, "log", log);
@@ -1763,6 +1777,7 @@ char *FLHostRunDeviceMatch(long long generation, const char *schemaJSON, const c
     // java:121 finally: only this generation's abort clears the recurrent state
     // and releases the lease it was begun with.
     [platform abortBattleForGeneration:generation];
+    Py_DECREF(abi);
     Py_DECREF(lease);
     return text;
 }
@@ -1791,4 +1806,38 @@ char *FLHostBootstrapAndRunDeviceMatch(long long generation, const char *schemaJ
     Py_XDECREF(log);
     Py_Finalize();
     return result;
+}
+
+// One serial worker owns all Python objects for a viewing.
+void *FLHostOpenReview(const char *path, const char *digest) {
+    if (!Py_IsInitialized()) return NULL;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"firstlight"];
+    PyObject *module = PyImport_ImportModule("replay_review");
+    PyObject *backend = module ? PyObject_CallMethod(module, "ReviewBackend", "ssss",
+        path, assets.fileSystemRepresentation, digest, FLHostPinnedModelSHA256("everlight")) : NULL;
+    Py_XDECREF(module);
+    if (PyErr_Occurred()) PyErr_PrintEx(0);
+    PyGILState_Release(gil);
+    return backend;
+}
+
+char *FLHostReviewCall(void *backend, const char *operation, const char *payload) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *result = PyObject_CallMethod((PyObject *)backend, "call", "ss", operation, payload);
+    const char *utf8 = result ? PyUnicode_AsUTF8(result) : NULL;
+    char *text = utf8 ? strdup(utf8) : NULL;
+    Py_XDECREF(result);
+    if (PyErr_Occurred()) PyErr_PrintEx(0);
+    PyGILState_Release(gil);
+    return text;
+}
+
+void FLHostCloseReview(void *backend) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *closed = PyObject_CallMethod((PyObject *)backend, "close", NULL);
+    Py_XDECREF(closed);
+    if (PyErr_Occurred()) PyErr_PrintEx(0);
+    Py_DECREF((PyObject *)backend);
+    PyGILState_Release(gil);
 }

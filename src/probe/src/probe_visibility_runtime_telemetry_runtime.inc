@@ -291,30 +291,30 @@ std::uint64_t visibility_expected_caller_offset(VisibilityMutationKind kind) {
 // Android 232-251. Refresh the visibility ring epoch; the lock is only taken
 // at a generation/epoch change.
 void visibility_refresh_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  if (g_visibility_ring.identity(generation, state_epoch)) return;
-  while (g_visibility_ring.epoch_lock.test_and_set(std::memory_order_acquire)) {
-    g_visibility_ring.rejected.fetch_add(1, std::memory_order_relaxed);
+  if (observationEvents().visibility_ring.identity(generation, state_epoch)) return;
+  while (observationEvents().visibility_ring.epoch_lock.test_and_set(std::memory_order_acquire)) {
+    observationEvents().visibility_ring.rejected.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  if (!g_visibility_ring.identity(generation, state_epoch)) {
-    const std::uint64_t first = g_visibility_ring.next_sequence.load(std::memory_order_acquire);
-    g_visibility_ring.generation.store(generation, std::memory_order_release);
-    g_visibility_ring.state_epoch.store(state_epoch, std::memory_order_release);
-    g_visibility_ring.epoch_first.store(first, std::memory_order_release);
-    g_visibility_ring.oldest_retained.store(first, std::memory_order_release);
-    g_visibility_ring.overflow.store(0, std::memory_order_release);
-    g_visibility_ring.rejected.store(0, std::memory_order_release);
+  if (!observationEvents().visibility_ring.identity(generation, state_epoch)) {
+    const std::uint64_t first = observationEvents().visibility_ring.next_sequence.load(std::memory_order_acquire);
+    observationEvents().visibility_ring.generation.store(generation, std::memory_order_release);
+    observationEvents().visibility_ring.state_epoch.store(state_epoch, std::memory_order_release);
+    observationEvents().visibility_ring.epoch_first.store(first, std::memory_order_release);
+    observationEvents().visibility_ring.oldest_retained.store(first, std::memory_order_release);
+    observationEvents().visibility_ring.overflow.store(0, std::memory_order_release);
+    observationEvents().visibility_ring.rejected.store(0, std::memory_order_release);
     // TelemetryRing::identity() requires active; Android's identity compare
     // has no separate flag, so the epoch commit must arm the ring.
-    g_visibility_ring.active.store(true, std::memory_order_release);
+    observationEvents().visibility_ring.active.store(true, std::memory_order_release);
   }
-  g_visibility_ring.epoch_lock.clear(std::memory_order_release);
+  observationEvents().visibility_ring.epoch_lock.clear(std::memory_order_release);
 }
 
 // Android 253-256.
 void visibility_reject_capture(std::uint64_t generation, std::uint64_t state_epoch) {
   visibility_refresh_epoch(generation, state_epoch);
-  g_visibility_ring.rejected.fetch_add(1, std::memory_order_relaxed);
+  observationEvents().visibility_ring.rejected.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Android 258-275. iOS replaces the native ObjectManager walk with the same
@@ -343,14 +343,14 @@ std::uint64_t publish_visibility_runtime_record(TelemetryVisibilityEvent record)
     }
   }
   visibility_refresh_epoch(record.generation, record.state_epoch);
-  const std::uint64_t sequence = g_visibility_ring.next_sequence.fetch_add(1, std::memory_order_acq_rel);
+  const std::uint64_t sequence = observationEvents().visibility_ring.next_sequence.fetch_add(1, std::memory_order_acq_rel);
   record.sequence = sequence;
-  const std::uint64_t first = g_visibility_ring.epoch_first.load(std::memory_order_acquire);
-  if (sequence >= first + kVisibilityRingCapacity) g_visibility_ring.overflow.fetch_add(1, std::memory_order_relaxed);
+  const std::uint64_t first = observationEvents().visibility_ring.epoch_first.load(std::memory_order_acquire);
+  if (sequence >= first + kVisibilityRingCapacity) observationEvents().visibility_ring.overflow.fetch_add(1, std::memory_order_relaxed);
   const std::uint32_t index = static_cast<std::uint32_t>((sequence - 1) % kVisibilityRingCapacity);
-  g_visibility_ring.published_sequence[index].store(0, std::memory_order_relaxed);
-  g_visibility_ring.records[index] = record;
-  g_visibility_ring.published_sequence[index].store(sequence, std::memory_order_release);
+  observationEvents().visibility_ring.published_sequence[index].store(0, std::memory_order_relaxed);
+  observationEvents().visibility_ring.records[index] = record;
+  observationEvents().visibility_ring.published_sequence[index].store(sequence, std::memory_order_release);
   return sequence;
 }
 

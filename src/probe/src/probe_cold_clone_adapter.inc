@@ -1019,6 +1019,7 @@ void engine_read_body(void *manager, void *stream, std::int32_t flag, void *tail
   // fixture. The admission/refusal path is start_cold_home_scene's own; the
   // pump never fabricates a started scene.
   if (pump.home) {
+    replay::end_session();
     // cold_player_scene/local_app_scene.inc:156-169 order: the session half has
     // already stopped (running=false, native manager cleared); now unbind the
     // engine cold-scene manager, deck/cosmetic storage and end the combat epoch
@@ -1094,13 +1095,16 @@ void engine_read_body(void *manager, void *stream, std::int32_t flag, void *tail
     }
     // local_app_scene.inc:240-243: commit g_local_native_manager=g_cold_scene_manager,
     // then running=true and battleCreated(generation), all on this result.
-    (void)localstate::session_battle_started(
+    if (localstate::session_battle_started(
         receipt.battle_started,
         reinterpret_cast<std::uint64_t>(cold_player::scene_manager()),
         reinterpret_cast<std::uint64_t>(cold_player::scene_world()),
         static_cast<std::uint32_t>(cold_player::scene_generation()),
         reinterpret_cast<std::uint64_t>(cold_player::scene_controller()),
-        receipt.generation);
+        receipt.generation)) {
+      replay::begin(cold_player::scene_manager(), cold_player::scene_world(), receipt.generation,
+                    static_cast<std::uint32_t>(localstate::session_native_epoch()));
+    }
   }
   return receipt;
 }
@@ -1317,6 +1321,7 @@ bool run_on_frame() {
 // (stock module update -> owner_update -> run_on_frame); an inlined copy would
 // hide the only live route this unit has on iOS.
 __attribute__((noinline)) void owner_update(void *singleton, float seconds) {
+  replay::before_owner_update(singleton);
   run_on_frame();
   const Pacing &pacing = adapter::g_pacing;
   // cold_clone_adapter.inc:264-266: no server clock needs to catch up while the
@@ -1338,8 +1343,10 @@ __attribute__((noinline)) void owner_update(void *singleton, float seconds) {
     }
   }
   // :281: the stock continuation runs exactly once, after every clamp.
-  if (adapter::g_original_cold_owner_update != nullptr)
+  if (adapter::g_original_cold_owner_update != nullptr) {
     adapter::g_original_cold_owner_update(singleton, seconds);
+    replay::update_review_hud(singleton, seconds);
+  }
 }
 
 

@@ -56,12 +56,13 @@ namespace crprobe {
 namespace battlepicker {
 
 bool ValidAiId(const char *id) {
-  // battle_picker_bridge.cpp:23-29, byte-for-byte predicate.
+  // The five Android catalog IDs and the locally installed yes-delay policy.
   return id != nullptr &&
          (std::strcmp(id, "general") == 0 || std::strcmp(id, "il") == 0 ||
           std::strcmp(id, "active_il") == 0 ||
           std::strcmp(id, "hog26_proactive") == 0 ||
-          std::strcmp(id, "hog26_measured") == 0);
+          std::strcmp(id, "hog26_measured") == 0 ||
+          std::strcmp(id, "everlight") == 0);
 }
 
 bool InitBattlePickerBridge(const BattlePickerHost *host) {

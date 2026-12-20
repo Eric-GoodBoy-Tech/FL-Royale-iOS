@@ -43,6 +43,7 @@
 
 #include <TargetConditionals.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,11 +119,14 @@ void *g_scene_token_override = nullptr;
 std::int64_t g_model_generation = 0;
 std::string g_selected_id;
 
-// Catalog storage; only used inside ParseCatalog/HandleRequest.
+// A catalog choice and its installed model ABI resources.
 struct CatalogChoice {
   std::string id;
   std::string label;
   std::string description;
+  std::string artifact;
+  std::string schema_file = kSchemaFile;
+  std::string binding_file = kBindingFile;
   bool available = false;
 };
 
@@ -185,6 +189,7 @@ bool ModelArtifact(const std::string &id, std::string *artifact) {
       {"active_il", "v4_active_il_fullshape_uint8_embedded.onnx"},
       {"hog26_proactive", "v4_hog26_1_fullshape_uint8_embedded.onnx"},
       {"hog26_measured", "v4_hog26_2_fullshape_uint8_embedded.onnx"},
+      {"everlight", "v4_everlight_fullshape_uint8_embedded.onnx"},
   };
   for (const auto &entry : kMap) {
     if (id == entry.id) {
@@ -203,6 +208,20 @@ bool ValidCatalogId(const std::string &id) {
                     (character >= '0' && character <= '9') || character == '_';
     if (!ok) return false;
   }
+  return true;
+}
+
+bool ReadCatalogAbiBasename(NSDictionary *model, NSString *key, std::string *basename) {
+  id value = model[key];
+  if (value == nil) return true;
+  if (![value isKindOfClass:[NSString class]]) return false;
+  NSString *name = (NSString *)value;
+  const char *utf8 = name.UTF8String;
+  if (utf8 == nullptr || ![name hasSuffix:@".json"] || [name containsString:@"/"] ||
+      std::strlen(utf8) != [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+    return false;
+  }
+  basename->assign(utf8);
   return true;
 }
 
@@ -273,9 +292,15 @@ bool ParseCatalog(std::vector<CatalogChoice> *choices, std::string *reason) {
       choice.label = labelUtf8 != nullptr ? labelUtf8 : choice.id.c_str();
       const char *descriptionUtf8 = description.UTF8String;
       choice.description = descriptionUtf8 != nullptr ? descriptionUtf8 : "";
-      std::string artifact;
-      choice.available =
-          ModelArtifact(choice.id, &artifact) && FileExists(FirstlightPath(artifact.c_str()));
+      if (!ReadCatalogAbiBasename(model, @"tensor_schema", &choice.schema_file) ||
+          !ReadCatalogAbiBasename(model, @"tensor_binding", &choice.binding_file)) {
+        *reason = "invalid AI catalog ABI filename";
+        return false;
+      }
+      choice.available = ModelArtifact(choice.id, &choice.artifact) &&
+                         FileExists(FirstlightPath(choice.artifact.c_str())) &&
+                         FileExists(FirstlightPath(choice.schema_file.c_str())) &&
+                         FileExists(FirstlightPath(choice.binding_file.c_str()));
       choices->push_back(std::move(choice));
     }
     NSString *defaultId = root[@"default"];
@@ -330,21 +355,24 @@ struct LoadOutcome {
 // Android Future.
 LoadOutcome RunLoad(const std::string &aiId) {
   LoadOutcome outcome;
-  std::string artifact;
-  if (!ModelArtifact(aiId, &artifact)) {
+  std::vector<CatalogChoice> catalog;
+  if (!ParseCatalog(&catalog, &outcome.reason)) return outcome;
+  const auto choice = std::find_if(catalog.begin(), catalog.end(), [&aiId](const CatalogChoice &model) {
+    return model.id == aiId;
+  });
+  if (choice == catalog.end()) {
     outcome.reason = "unknown AI id";
     return outcome;
   }
-  const std::string modelPath = FirstlightPath(artifact.c_str());
-  const std::string schemaPath = FirstlightPath(kSchemaFile);
-  const std::string bindingPath = FirstlightPath(kBindingFile);
-  if (!FileExists(modelPath) || !FileExists(schemaPath) || !FileExists(bindingPath)) {
+  if (!choice->available) {
     outcome.reason = "picker model/ABI resource missing";
     return outcome;
   }
+  const std::string modelPath = FirstlightPath(choice->artifact.c_str());
   std::string schema;
   std::string binding;
-  if (!ReadFile(schemaPath, &schema) || !ReadFile(bindingPath, &binding)) {
+  if (!ReadFile(FirstlightPath(choice->schema_file.c_str()), &schema) ||
+      !ReadFile(FirstlightPath(choice->binding_file.c_str()), &binding)) {
     outcome.reason = "picker ABI JSON unreadable";
     return outcome;
   }

@@ -253,6 +253,8 @@ SOURCES=(
   "${SRC}/probe_engine_bridge.cpp"
   "${SRC}/probe_native_touch.cpp"
   "${SRC}/probe_local_state.cpp"
+  "${SRC}/probe_replay.mm"
+  "${SRC}/probe_battle_log.cpp"
   "${SRC}/probe_battle_picker_bridge.cpp"
   "${SRC}/probe_battle_picker_host.mm"
   "${SRC}/probe_combat_eta.cpp"

@@ -42,7 +42,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="$REPO_ROOT"
-DATA_ROOT="${CR_DATA_ROOT:-$HOME/cr-data/porting}"
+DATA_ROOT="${CR_DATA_ROOT:-$HOME/fl-royale-ios-data}"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode-27.2.0-Beta.app/Contents/Developer}"
 export PATH="$DEVELOPER_DIR/usr/bin:$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin:$PATH"
 

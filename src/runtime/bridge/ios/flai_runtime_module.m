@@ -146,7 +146,7 @@ static PyObject *FLRuntimeNextFrame(FLPythonRuntime *self, PyObject *args) {
     return PyUnicode_FromString(text.UTF8String);
 }
 
-static PyObject *FLRuntimeQueueAction(FLPythonRuntime *self, PyObject *args) {
+static PyObject *FLRuntimeQueueAction(FLPythonRuntime *self, PyObject *args, BOOL relative) {
     long long generation = 0, observed = 0, due = 0, hand = 0, card = 0;
     long long x = 0, y = 0, object = 0, secondary = 0;
     int isAbility = 0;
@@ -162,6 +162,7 @@ static PyObject *FLRuntimeQueueAction(FLPythonRuntime *self, PyObject *args) {
     receipt = [runtime queueActionGeneration:generation
                                 observedTick:observed
                                      dueTick:due
+                                    relative:relative
                                    handIndex:hand
                                 cardGlobalId:card
                                            x:x
@@ -175,6 +176,14 @@ static PyObject *FLRuntimeQueueAction(FLPythonRuntime *self, PyObject *args) {
         return NULL;
     }
     return PyUnicode_FromString(receipt.UTF8String);
+}
+
+static PyObject *FLRuntimeQueueActionAbsolute(FLPythonRuntime *self, PyObject *args) {
+    return FLRuntimeQueueAction(self, args, NO);
+}
+
+static PyObject *FLRuntimeQueueActionAfter(FLPythonRuntime *self, PyObject *args) {
+    return FLRuntimeQueueAction(self, args, YES);
 }
 
 static PyObject *FLRuntimeInfer(FLPythonRuntime *self, PyObject *args) {
@@ -283,7 +292,10 @@ static PyObject *FLRuntimeSessionStatus(FLPythonRuntime *self, PyObject *Py_UNUS
 static PyMethodDef FLRuntimeMethods[] = {
     {"nextFrame", (PyCFunction)FLRuntimeNextFrame, METH_VARARGS,
      "nextFrame(generation, tick) -> str | None"},
-    {"queueAction", (PyCFunction)FLRuntimeQueueAction, METH_VARARGS,
+    {"queueActionAfter", (PyCFunction)FLRuntimeQueueActionAfter, METH_VARARGS,
+     "queueActionAfter(generation, observed_tick, execute_in_ticks, hand_index, card_global_id, x, y, "
+     "is_ability, object_index, secondary_index) -> receipt JSON"},
+    {"queueAction", (PyCFunction)FLRuntimeQueueActionAbsolute, METH_VARARGS,
      "queueAction(generation, observed_tick, due_tick, hand_index, card_global_id, x, y, "
      "is_ability, object_index, secondary_index) -> str"},
     {"infer", (PyCFunction)FLRuntimeInfer, METH_VARARGS,

@@ -20,11 +20,12 @@ typedef struct flai_model_identity_row {
 } flai_model_identity_row;
 
 static const flai_model_identity_row kFLAIModelIdentities[] = {
-    {"general", "v4_general_fullshape_uint8_embedded.onnx", "bfa2dfdb690830892d45af65a33ab5e8150231d8ea749b46566b6c3dc0a3ca71"},
-    {"il", "v4_il_fullshape_uint8_embedded.onnx", "06873bb43ee174b99db87a7eafe39e4a492170fc250a0c74472bbd588dd28b57"},
-    {"active_il", "v4_active_il_fullshape_uint8_embedded.onnx", "047a7bffade8af9b5414197a9e2af1868e629e9034de227d447cb26a01cd6ea5"},
-    {"hog26_proactive", "v4_hog26_1_fullshape_uint8_embedded.onnx", "81337494345592168ad619c962f0a6f564d13b9236e0f51872126273507f9fe3"},
-    {"hog26_measured", "v4_hog26_2_fullshape_uint8_embedded.onnx", "9571e2d84b33b48cf703848e437e3a2af2bbd3ab1721a4003faf7956a5c7b74a"},
+    {"general", "v4_general_fullshape_uint8_embedded.onnx", "c63b407a70e3a1f22b44aaab28ee2a6755ec10b1d2be7cd51160b2b5858acb0d"},
+    {"il", "v4_il_fullshape_uint8_embedded.onnx", "57a2ec563474fcdd66c679ca379537b00d11e11ab9f6add52c4173153c3bcd2e"},
+    {"active_il", "v4_active_il_fullshape_uint8_embedded.onnx", "0a2a539d4dd0702f7f7c7dc67e3abd501eca0f8a16c6fd083313e8e6695d38db"},
+    {"hog26_proactive", "v4_hog26_1_fullshape_uint8_embedded.onnx", "0754650618dd88e539ffe981e4f50bc6e1b7f3ae8077f6536bd1a18c50f5d301"},
+    {"hog26_measured", "v4_hog26_2_fullshape_uint8_embedded.onnx", "5caab93b8a1f6c7fe3da6355728e0faec56a6eddf75f3f7e62d5785660c80329"},
+    {"everlight", "v4_everlight_fullshape_uint8_embedded.onnx", "3fb45b44fd576e0f6efa00f91a7a4d34d7e2fb9de819fb7fea1f9a0338c71850"},
 };
 
 #define kFLAIModelIdentityCount \

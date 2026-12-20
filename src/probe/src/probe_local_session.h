@@ -107,6 +107,7 @@ struct LocalAction {
   std::uint64_t generation = 0;
   int observed = -1;
   int due = -1;
+  int execute_after = 0;
   int hand = -1;
   int expected_card = 0;
   int x = 0;
@@ -254,8 +255,13 @@ std::uint64_t session_claim_native_capture(std::uint64_t manager, std::uint64_t 
     std::uint64_t expected_revision = 0);
 // A nonzero revision commits only to the same still-running native owner. Delta
 // and frame publication are atomic; an in-flight old encoder cannot poison reset.
+struct TerminalCommit {
+  void (*publish)(const void *) = nullptr;
+  const void *context = nullptr;
+};
 int session_capture_frame(int tick, bool terminal, const std::string &json, int result_code = 0,
-                          std::uint64_t revision = 0, const LocalEventDelta *delta = nullptr);
+                          std::uint64_t revision = 0, const LocalEventDelta *delta = nullptr,
+                          TerminalCommit commit = {});
 // local_app_jni.inc:29-41 without the condition_variable wait.
 FrameDelivery session_next_frame(std::uint64_t generation, int wanted_tick);
 // Original 8-second wait/retry semantics, worker thread only. Uses the same
@@ -274,11 +280,12 @@ void session_clear_frames();
 // original's; a timeout marks the request cancelled and returns its receipt.
 ActionReceipt session_submit_action(std::uint64_t generation, int observed, int due, int hand,
                                     int expected_card, int x, int y, bool ability,
-                                    int object_index, int secondary_index);
+                                    int object_index, int secondary_index, bool relative_to_queue = false);
 // local_runtime_bridge.inc:56-58: swap the mailbox out. The dequeued requests stay
 // owned together with their submitter, so a reset cannot drop an in-flight receipt.
 std::vector<std::shared_ptr<LocalAction>> session_take_actions();
-void session_complete_action(const std::shared_ptr<LocalAction> &request, const std::string &result);
+void session_complete_action(const std::shared_ptr<LocalAction> &request, const std::string &result,
+                             int scheduled_tick = -1);
 std::size_t session_pending_commands();
 void session_clear_commands();
 // g_local_native_manager: the manager the committed native owner bound.
@@ -288,6 +295,8 @@ std::uint64_t session_native_manager();
 // through the telemetry/arm publication.
 std::uint64_t session_native_world();
 std::uint64_t session_native_epoch();
+bool session_accepts_recorded_command(std::uintptr_t manager, std::uintptr_t world,
+                                     std::uint64_t generation, std::uint32_t epoch);
 
 // ---- event delta (local_event_delta.inc:1-26) ----------------------------
 

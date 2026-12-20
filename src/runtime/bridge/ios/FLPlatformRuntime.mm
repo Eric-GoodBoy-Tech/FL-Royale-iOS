@@ -32,7 +32,6 @@ NSString *const FLPlatformRuntimeErrorDomain = @"FLPlatformRuntimeError";
 static const NSUInteger kDecisionInputCount = 89;
 // The three runtime-owned recurrent inputs appended before the 92-input ORT run.
 static const NSUInteger kRecurrentWidth = 512;
-static const NSUInteger kRecurrentBytes = 512 * sizeof(float);
 // RecurrentPolicySession.java:22-23: FIRST_INFERENCE_TICK = 90,
 // INFERENCE_TICK_STRIDE = 5. The runtime owns the same absolute tick grid.
 static const int64_t kPolicyFirstTick = 90;
@@ -189,6 +188,21 @@ static NSArray<NSDictionary *> *FLParseBindingOutputs(NSString *bindingJSON) {
     return result.count ? result : FLDefaultOutputs();
 }
 
+static NSDictionary *FLOutputNamed(NSArray<NSDictionary *> *outputs, NSString *name) {
+    for (NSDictionary *entry in outputs) {
+        if ([entry[@"name"] isEqualToString:name]) return entry;
+    }
+    return nil;
+}
+
+static NSUInteger FLRecurrentBytes(NSArray<NSDictionary *> *outputs) {
+    NSDictionary *hidden = FLOutputNamed(outputs, @"next_hidden");
+    NSDictionary *cell = FLOutputNamed(outputs, @"next_cell");
+    if (![hidden[@"dtype"] isEqualToString:@"float32"] || ![cell[@"dtype"] isEqualToString:@"float32"] ||
+        ![hidden[@"shape"] isEqual:cell[@"shape"]]) return 0;
+    return FLShapeCount(hidden[@"shape"]) * sizeof(float);
+}
+
 /// Decodes one little-endian int64 tensor into a scalar (count == 1) or an array.
 static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error) {
     NSString *dtype = spec[@"dtype"];
@@ -237,6 +251,7 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
 - (nullable NSString *)queueActionGeneration:(int64_t)generation
                                 observedTick:(int64_t)observedTick
                                      dueTick:(int64_t)dueTick
+                                    relative:(BOOL)relative
                                    handIndex:(int64_t)handIndex
                                 cardGlobalId:(int64_t)cardGlobalId
                                            x:(int64_t)x
@@ -302,7 +317,9 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
 
 @implementation FLPlatformRuntime {
     id<FLNativeRunner> _runner;
+    NSArray<NSDictionary *> *_bootOutputs;
     NSArray<NSDictionary *> *_outputs;
+    NSUInteger _recurrentBytes;
     BOOL _stateInitialized;
     int64_t _stateGeneration;
     BOOL _episodeStarted;
@@ -326,7 +343,7 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
                          bindingJSON:(nullable NSString *)bindingJSON {
     if ((self = [super init])) {
         _runner = runner;
-        _outputs = FLParseBindingOutputs(bindingJSON);
+        _bootOutputs = FLParseBindingOutputs(bindingJSON);
         pthread_mutex_init(&_stateLock, NULL);
         _stateInitialized = NO;
         _stateGeneration = 0;
@@ -336,8 +353,6 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
         _stateFailed = NO;
         _episodeStarted = NO;
         _battleLease = NULL;
-        _hidden = [NSMutableData dataWithLength:kRecurrentBytes];
-        _cell = [NSMutableData dataWithLength:kRecurrentBytes];
     }
     return self;
 }
@@ -360,8 +375,8 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     _stateReady = YES;
     _stateFailed = NO;
     _episodeStarted = NO;
-    _hidden = [NSMutableData dataWithLength:kRecurrentBytes];
-    _cell = [NSMutableData dataWithLength:kRecurrentBytes];
+    _hidden = [NSMutableData dataWithLength:_recurrentBytes];
+    _cell = [NSMutableData dataWithLength:_recurrentBytes];
 }
 
 - (void)resetStateForGeneration:(int64_t)generation {
@@ -371,18 +386,31 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
 }
 
 - (void)beginBattleForGeneration:(int64_t)generation lease:(void *_Nullable)lease {
+    [self beginBattleForGeneration:generation lease:lease bindingJSON:nil];
+}
+
+- (BOOL)beginBattleForGeneration:(int64_t)generation
+                         lease:(void *_Nullable)lease
+                   bindingJSON:(NSString *)bindingJSON {
+    NSArray<NSDictionary *> *outputs = bindingJSON ? FLParseBindingOutputs(bindingJSON) : _bootOutputs;
+    NSUInteger recurrentBytes = FLRecurrentBytes(outputs);
+    if (recurrentBytes == 0) return NO;
+
     // RecurrentPolicySession.beginBattle: take this battle's lease (the caller's
     // PolicyLease equivalent), invalidate older steps, then reset. A newer
     // generation's begin replaces the stored lease, which also releases the
     // superseded battle's reference exactly once.
     PyObject *previous = NULL;
     pthread_mutex_lock(&_stateLock);
+    _outputs = outputs;
+    _recurrentBytes = recurrentBytes;
     [self resetStateLockedForGeneration:generation];
     previous = _battleLease;
     _battleLease = (PyObject *)lease;
     if (_battleLease != NULL) Py_INCREF(_battleLease);
     pthread_mutex_unlock(&_stateLock);
     if (previous != NULL) FLLeaseRelease(previous);
+    return YES;
 }
 
 - (void)abortBattleForGeneration:(int64_t)generation {
@@ -399,8 +427,8 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     _stateReady = NO;
     _stateFailed = YES;
     _episodeStarted = NO;
-    _hidden = [NSMutableData dataWithLength:kRecurrentBytes];
-    _cell = [NSMutableData dataWithLength:kRecurrentBytes];
+    _hidden = [NSMutableData dataWithLength:_recurrentBytes];
+    _cell = [NSMutableData dataWithLength:_recurrentBytes];
     released = _battleLease;
     _battleLease = NULL;
     pthread_mutex_unlock(&_stateLock);
@@ -420,13 +448,6 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     pthread_mutex_unlock(&_stateLock);
 }
 
-- (nullable NSDictionary *)outputNamed:(NSString *)name {
-    for (NSDictionary *entry in _outputs) {
-        if ([entry[@"name"] isEqualToString:name]) return entry;
-    }
-    return nil;
-}
-
 - (nullable NSString *)nextFrameGeneration:(int64_t)generation tick:(int64_t)tick {
     return [_runner nextFrameGeneration:generation tick:tick];
 }
@@ -434,6 +455,7 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
 - (nullable NSString *)queueActionGeneration:(int64_t)generation
                                 observedTick:(int64_t)observedTick
                                      dueTick:(int64_t)dueTick
+                                    relative:(BOOL)relative
                                    handIndex:(int64_t)handIndex
                                 cardGlobalId:(int64_t)cardGlobalId
                                            x:(int64_t)x
@@ -444,6 +466,7 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     return [_runner queueActionGeneration:generation
                              observedTick:observedTick
                                   dueTick:dueTick
+                                 relative:relative
                                 handIndex:handIndex
                              cardGlobalId:cardGlobalId
                                         x:x
@@ -514,24 +537,20 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     // production or research path that infers before onNativeBattleCreated has
     // begun the battle, so a step without a begun battle is refused instead of
     // bootstrapping a lease-less state.
-    if (!_stateInitialized) {
-        if (error) *error = FLError(@"policy step for a battle that has not begun");
-        return nil;
-    }
-    if (_stateGeneration != generation) {
-        if (error) *error = FLError(@"policy step for a previous battle generation");
-        return nil;
-    }
-
     NSData *hidden = nil;
     NSData *cell = nil;
     BOOL episodeStarted = NO;
     uint64_t stepEpoch = 0;
     PyObject *lease = NULL;
     int64_t expected = 0;
-    int guard = 0;  // 0 accepted, 1 inactive, 2 no lease, 3 wrong tick
+    int guard = 0;
+    NSArray<NSDictionary *> *outputSpecs = nil;
     pthread_mutex_lock(&_stateLock);
-    if (!_stateReady || _stateFailed) {
+    if (!_stateInitialized) {
+        guard = 4;
+    } else if (_stateGeneration != generation) {
+        guard = 5;
+    } else if (!_stateReady || _stateFailed) {
         guard = 1;
     } else if (_battleLease == NULL) {
         // GameOrtBootstrap.isCurrent(lease) has nothing to validate against.
@@ -548,6 +567,7 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
         cell = _cell;
         episodeStarted = _episodeStarted;
         stepEpoch = _stateEpoch;
+        outputSpecs = _outputs;
     }
     pthread_mutex_unlock(&_stateLock);
     if (guard != 0) {
@@ -555,6 +575,10 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
             if (error) *error = FLError(@"policy step for an inactive battle generation");
         } else if (guard == 2) {
             if (error) *error = FLError(@"policy lease unavailable for the active battle");
+        } else if (guard == 4) {
+            if (error) *error = FLError(@"policy step for a battle that has not begun");
+        } else if (guard == 5) {
+            if (error) *error = FLError(@"policy step for a previous battle generation");
         } else if (error) {
             *error = FLError([NSString stringWithFormat:@"Expected policy tick %lld, got %lld",
                                                         (long long)expected, (long long)tick]);
@@ -577,12 +601,12 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
         [self markStateFailedForEpoch:stepEpoch];
         return nil;
     }
-    if (outputs.count != _outputs.count) {
+    if (outputs.count != outputSpecs.count) {
         [self markStateFailedForEpoch:stepEpoch];
         if (error) {
             *error = FLError([NSString stringWithFormat:@"_flort returned %lu outputs, expected %lu",
                                                         (unsigned long)outputs.count,
-                                                        (unsigned long)_outputs.count]);
+                                                        (unsigned long)outputSpecs.count]);
         }
         return nil;
     }
@@ -597,8 +621,8 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     });
 
     NSMutableDictionary<NSString *, id> *decision = [NSMutableDictionary dictionary];
-    for (NSUInteger i = 0; i < _outputs.count; i++) {
-        NSDictionary *spec = _outputs[i];
+    for (NSUInteger i = 0; i < outputSpecs.count; i++) {
+        NSDictionary *spec = outputSpecs[i];
         NSString *name = spec[@"name"];
         if (![decisionNames containsObject:name]) continue;  // next_hidden/next_cell stay internal
         id value = FLDecodeInt64Tensor(outputs[i], spec, error);
@@ -610,15 +634,20 @@ static id FLDecodeInt64Tensor(NSData *data, NSDictionary *spec, NSError **error)
     }
 
     // Retain the recurrent state for the next decision tick.
-    NSDictionary *hiddenSpec = [self outputNamed:@"next_hidden"];
-    NSDictionary *cellSpec = [self outputNamed:@"next_cell"];
+    NSDictionary *hiddenSpec = FLOutputNamed(outputSpecs, @"next_hidden");
+    NSDictionary *cellSpec = FLOutputNamed(outputSpecs, @"next_cell");
     if (!hiddenSpec || !cellSpec) {
         [self markStateFailedForEpoch:stepEpoch];
         if (error) *error = FLError(@"binding has no next_hidden/next_cell outputs");
         return nil;
     }
-    NSUInteger hiddenIndex = [_outputs indexOfObject:hiddenSpec];
-    NSUInteger cellIndex = [_outputs indexOfObject:cellSpec];
+    NSUInteger hiddenIndex = [outputSpecs indexOfObject:hiddenSpec];
+    NSUInteger cellIndex = [outputSpecs indexOfObject:cellSpec];
+    if (outputs[hiddenIndex].length != hidden.length || outputs[cellIndex].length != cell.length) {
+        [self markStateFailedForEpoch:stepEpoch];
+        if (error) *error = FLError(@"recurrent output does not match the battle policy ABI");
+        return nil;
+    }
     // Commit only if the same epoch that produced this run is still current;
     // an abort or a newer beginBattle during the ORT call invalidates the
     // result instead of letting it write the newer generation's state
@@ -1170,6 +1199,7 @@ static FLHostSessionEntries FLHostSessionBind(void) {
 - (nullable NSString *)queueActionGeneration:(int64_t)generation
                                 observedTick:(int64_t)observedTick
                                      dueTick:(int64_t)dueTick
+                                    relative:(BOOL)relative
                                    handIndex:(int64_t)handIndex
                                 cardGlobalId:(int64_t)cardGlobalId
                                            x:(int64_t)x
@@ -1182,12 +1212,9 @@ static FLHostSessionEntries FLHostSessionBind(void) {
     // full-mailbox guards, the enqueue, the 2 s native mailbox wait and the
     // resolved receipt. It returns only after the engine thread completed this
     // request, so no deferred failure can stand in for the original receipt.
-    static FLHostQueueActionFn queue = nullptr;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
-        queue = (FLHostQueueActionFn)dlsym(RTLD_DEFAULT, "crprobe_host_local_queue_action");
-    }
+    static const auto queueAbsolute = (FLHostQueueActionFn)dlsym(RTLD_DEFAULT, "crprobe_host_local_queue_action");
+    static const auto queueAfter = (FLHostQueueActionFn)dlsym(RTLD_DEFAULT, "crprobe_host_local_queue_action_after");
+    const FLHostQueueActionFn queue = relative ? queueAfter : queueAbsolute;
     if (queue == nullptr) return FLRunnerFailureReceipt(@"native action mailbox entry missing");
     const char *text = queue((uint64_t)generation, (int)observedTick, (int)dueTick, (int)handIndex,
                              (int)cardGlobalId, (int)x, (int)y, isAbility ? 1 : 0,

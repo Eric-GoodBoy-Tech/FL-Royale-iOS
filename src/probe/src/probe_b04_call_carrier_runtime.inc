@@ -192,8 +192,8 @@ bool b04_epoch(CombatTelemetryEpoch *out, bool *exact = nullptr) {
   if (exact != nullptr) *exact = false;
   // Pre-load/boundary fallback: the observation pair is the only identity
   // before the combat bridge arms.  Records still go through the ring gate.
-  out->generation = g_previous_generation.load(std::memory_order_acquire);
-  out->state_epoch = g_previous_state_epoch.load(std::memory_order_acquire);
+  out->generation = previousObservation().previous_generation.load(std::memory_order_acquire);
+  out->state_epoch = previousObservation().previous_state_epoch.load(std::memory_order_acquire);
   out->tick = -1;
   out->object_manager = nullptr;
   out->game_manager = nullptr;

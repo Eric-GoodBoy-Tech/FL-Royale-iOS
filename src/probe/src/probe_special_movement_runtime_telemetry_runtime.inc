@@ -39,21 +39,21 @@ std::uint64_t special_movement_caller_offset(std::uint64_t address, std::uint64_
 // Android 54-56. Section 2 probe-internal helper (install=none both; the only
 // caller is the probe epoch boundary).
 void begin_special_movement_runtime_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_special_ring.begin(generation, state_epoch);
+  observationEvents().special_ring.begin(generation, state_epoch);
 }
 
 // Android 58-60. TelemetryRing::reject() is the epoch-admitted form: the
 // rejection is counted only when the generation/state_epoch still match.
 // Section 2 probe-internal helper (install=none both).
 void reject_special_movement_record(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_special_ring.reject(generation, state_epoch);
+  observationEvents().special_ring.reject(generation, state_epoch);
 }
 
 // Android 62-64. telemetry_ring_publish_record() is the epoch-admitted publish:
 // it refuses a stale epoch and re-checks the identity around the slot copy.
 // Section 2 probe-internal helper (install=none both).
 std::uint64_t publish_special_movement_record(TelemetrySpecialEvent record) {
-  return telemetry_ring_publish_record(g_special_ring, record.generation, record.state_epoch, record);
+  return telemetry_ring_publish_record(observationEvents().special_ring, record.generation, record.state_epoch, record);
 }
 
 // Android 66-71. Exact body: validated && present on both facts plus the six
@@ -167,8 +167,8 @@ void special_movement_pending_store(std::int32_t native_object_id, const Telemet
   }
   const std::uint32_t sequence = slot->sequence.load(std::memory_order_relaxed);
   slot->sequence.store(sequence + 1, std::memory_order_seq_cst);
-  slot->generation = g_previous_generation.load(std::memory_order_acquire);
-  slot->state_epoch = g_previous_state_epoch.load(std::memory_order_acquire);
+  slot->generation = previousObservation().previous_generation.load(std::memory_order_acquire);
+  slot->state_epoch = previousObservation().previous_state_epoch.load(std::memory_order_acquire);
   slot->native_object_id = native_object_id;
   slot->previous = previous;
   slot->requested_x = requested_x;

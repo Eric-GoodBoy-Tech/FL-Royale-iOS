@@ -2,13 +2,11 @@
 
 English · [简体中文](README.zh-CN.md)
 
-An iOS port of [FL Royale] 1.8-r1. Pick an AI opponent in the lobby and play a match offline.
-
-This repository contains the port's source code and builds its standalone components. The installable app is built separately.
+An iOS port of [FL Royale] 1.8-r1. Play offline against an AI opponent, review the replay alongside AI recommendations, or take over the match and try another play.
 
 ## Install
 
-Get the install kit and its matching runtime from [Releases]. The `README.md` inside the kit walks you through signing, installing the app, and copying the runtime. To have an agent help with that, copy this prompt.
+Download the latest install kit from [Releases]. It includes the runtime. Follow the README inside the kit to sign and install the app, or copy the prompt below.
 
 <details>
 <summary>Copy a prompt for your agent</summary>
@@ -16,7 +14,7 @@ Get the install kit and its matching runtime from [Releases]. The `README.md` in
 ```text
 Help me get FL Royale iOS. Start with the install kit.
 
-App. Go to https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases for the install kit and its matching runtime. Show me the files and total size, then ask whether to download them. Check the SHA-256 hashes after downloading. Follow the README.md inside the kit. Tell me which iPhone you’ll use, then ask before signing or installing anything.
+App. Go to https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases for the latest install kit and SHA256SUMS.txt. Show me the files and total size, then ask whether to download them. Check the SHA-256 hashes after downloading. Follow the README.md inside the kit. Tell me which iPhone you’ll use, then ask before signing or installing anything.
 
 Source. Ask before cloning https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS.git or downloading any build tools. Follow “Build from source” in README.md for the dependency links and build commands.
 ```
@@ -25,7 +23,9 @@ Source. Ask before cloning https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS.gi
 
 ## Build from source
 
-You’ll need a Mac with Xcode and CMake 3.22 or later. [Download Xcode] · [Download CMake]
+For the full iPhone app, follow [Build the iOS product](BUILD-PRODUCT.md).
+
+For standalone libraries and tests, use a Mac with Xcode and CMake 3.22 or later. [Download Xcode] · [Download CMake]
 
 ```sh
 git clone https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS.git
@@ -63,8 +63,6 @@ Configure with `-DFLROYALE_BUILD_PYTHON_BRIDGE=ON` to build `libflroyale_python_
 Set `FLROYALE_ONNXRUNTIME_FRAMEWORK` in the same CMake configuration to build `libflroyale_ort_bridge.a`. Use the `onnxruntime.framework` slice for your target, including its C API headers. The app that links the bridge supplies the models and tensor configuration.
 
 [Python for macOS] · [Python for iOS] · [ONNX Runtime for iOS]
-
-The client-specific code in `src/probe/` and the Python modules in `src/runtime/python/` are available as source for reference. The build commands above cover the standalone libraries and optional bridges.
 
 ## License
 

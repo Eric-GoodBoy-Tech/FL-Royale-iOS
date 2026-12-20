@@ -363,6 +363,67 @@ def _elixir_generated_raw(start_tick: int, end_tick: int) -> float:
     return generated
 
 
+# Touch-time elixir legality (C1 fix).  A policy decision at native tick d may
+# touch its micro-actions at delay bins k = 0..4 (0..200 ms, one native tick
+# per bin; the engine executes each touch 20 ticks later).  Elixir available
+# to the touch at bin k is
+#
+#     e(k) = max(e0, min(10, e0 + regen(d) * k))      e0 = max(0, raw - reserved)
+#
+# with ``regen(d)`` the ELIXIR_SEGMENTS rate at the decision tick (a segment
+# change inside the 5-tick window is ignored, which is conservative) and
+# ``reserved`` the cost of in-flight own commands.  Touched commands stay
+# reserved until they execute, so a compound decision is legal when, in touch
+# order, every prefix fits: cost_i <= e(k_i) - sum_{j<i} cost_j.  The V4
+# decoder (``training.v4.decoding.ShadowCandidateLegality``) applies the same
+# rule to ``candidates.elixir`` (= e0) and the match multiplier.
+TOUCH_WINDOW_DELAY_BINS = 5
+# Half a raw unit (5e-5 elixir).  Costs and e0 are integral raw units, so this
+# is exact at bin 0 while absorbing the decoder's fp32 rounding near a bin edge
+# (a decoder-legal touch is always environment-legal).
+_TOUCH_AFFORDABLE_TOLERANCE_RAW = 0.5
+
+
+def _touch_window_elixir_raw(native_tick: int, effective_elixir_raw: int) -> tuple[float, ...]:
+    """Raw elixir available at each touch delay bin of the decision at ``native_tick``."""
+
+    start = float(effective_elixir_raw)
+    rate = _elixir_raw_per_tick(native_tick)
+    return tuple(max(start, min(100_000.0, start + rate * k)) for k in range(TOUCH_WINDOW_DELAY_BINS))
+
+
+def _earliest_affordable_bin(
+    cost_raw: int, window: Sequence[float], *, spent_raw: int = 0, first_bin: int = 0
+) -> int | None:
+    """First bin ``>= first_bin`` at which ``cost_raw`` fits after ``spent_raw``; None if none."""
+
+    for k in range(max(0, first_bin), len(window)):
+        if cost_raw <= window[k] - spent_raw + _TOUCH_AFFORDABLE_TOLERANCE_RAW:
+            return k
+    return None
+
+
+def _action_touch_delay_bin(action: ActionV1) -> int:
+    """Touch delay bin (0..4) of a policy command within its decision window.
+
+    V4 policy commands carry ``policy_delay_offset_bin``; live play submits
+    cards at the next tick but keeps the sampled bin in that metadata (its live
+    shadow restricts bins to the 50 ms cap, which the real touch never
+    precedes).  Other commands use ``execute_offset_ticks - base_latency_ticks``
+    (latency 1 unless declared), clamped to the window.
+    """
+
+    metadata = action.metadata
+    declared = metadata.get("policy_delay_offset_bin")
+    if type(declared) is int and 0 <= declared < TOUCH_WINDOW_DELAY_BINS:
+        return declared
+    latency = metadata.get("base_latency_ticks")
+    if type(latency) is not int or latency < 1:
+        latency = 1
+    offset = max(1, int(action.execute_offset_ticks or 1))
+    return min(TOUCH_WINDOW_DELAY_BINS - 1, max(0, offset - latency))
+
+
 class BattleEnvV1:
     """Parallel, two-sided, canonical battle environment.
 
@@ -391,6 +452,7 @@ class BattleEnvV1:
         shaping_beta: float = 0.0,
         shaping_tau_ticks: float = 1200.0,
         include_native_digest: bool = True,
+        delay_aware_legality: bool = False,
     ) -> None:
         environment_config = EnvironmentConfigV1(
             warmup_ticks=warmup_ticks,
@@ -403,6 +465,7 @@ class BattleEnvV1:
             include_native_digest=include_native_digest,
         )
         self.native = native or NativeClashEnv()
+        self.delay_aware_legality = delay_aware_legality
         verified_timeline = load_game_mode_timeline(STANDARD_GAME_MODE)
         self.mode_timeline = mode_timeline or verified_timeline
         if self.mode_timeline.game_mode_id != STANDARD_GAME_MODE:
@@ -497,6 +560,7 @@ class BattleEnvV1:
         ] = {}
         self._events: deque[EventV1] = deque(maxlen=event_limit)
         self._event_archive: dict[str, dict[str, int]] = {}
+        self.submitted: list[_PendingRecord | _PendingAbilityRecord] = []
         self._pending: list[_PendingRecord] = []
         self._pending_abilities: list[_PendingAbilityRecord] = []
         self._revealed: dict[int, set[int]] = {0: set(), 1: set()}
@@ -875,6 +939,7 @@ class BattleEnvV1:
             self._prime_rich_cache(self._raw, prefetched_rich)
         self._events.clear()
         self._event_archive.clear()
+        self.submitted.clear()
         self._pending.clear()
         self._pending_abilities.clear()
         self._revealed = {0: set(), 1: set()}
@@ -1525,7 +1590,10 @@ class BattleEnvV1:
     ) -> tuple[dict[int, tuple[AbilityRuntimeStateV1, EntityKey]], Mapping[str, Any]]:
         """Return only exact, currently legal native type-2 activations."""
 
-        native_command_available = callable(getattr(self.native, "queue_ability_action_at", None))
+        native_command_available = (
+            callable(getattr(self.native, "queue_ability_action_at", None))
+            or getattr(self.native, "external_ability_submission", False) is True
+        )
         context = rich_context or self._rich_context(source)
         if context is None:
             return {}, {"status": "unavailable", "reason": "rich_runtime_missing"}
@@ -1539,7 +1607,11 @@ class BattleEnvV1:
         if not native_command_available:
             return {}, {"status": "unavailable", "reason": "native_command_api_missing"}
         key_by_canonical_id = {canonical_id: entity_key for entity_key, canonical_id in context.canonical_ids.items()}
-        elixir = float(int(raw_player.get("elixirRaw", 0))) / 10_000.0
+        raw_elixir = int(raw_player.get("elixirRaw", 0))
+        elixir = raw_elixir / 10_000.0
+        raw_window = (
+            _touch_window_elixir_raw(int(source["tick"]), raw_elixir) if self.delay_aware_legality else None
+        )
         candidates: dict[int, tuple[AbilityRuntimeStateV1, EntityKey]] = {}
         reasons: dict[str, str] = {}
         for state in runtime.ability_runtime_states:
@@ -1565,7 +1637,10 @@ class BattleEnvV1:
                 reason = "charges_exhausted"
             elif state.elixir_cost is None:
                 reason = "elixir_cost_unknown"
-            elif state.elixir_cost > elixir:
+            elif (
+                state.elixir_cost > elixir if raw_window is None
+                else _earliest_affordable_bin(int(round(state.elixir_cost * 10_000)), raw_window) is None
+            ):
                 reason = "insufficient_elixir"
             elif source_entity in candidates:
                 reason = "duplicate_source_identity"
@@ -1766,6 +1841,24 @@ class BattleEnvV1:
                 if previous is not None and previous != base_card_id:
                     raise BattleEnvError("native form card maps to multiple base card identities")
                 aliases[form_card_id] = base_card_id
+        if self.delay_aware_legality:
+            # The public consume proves the form even when the private slot
+            # reader could not attest this player's evolution runtime.
+            for event in rich_context.snapshot.combat_events.events:
+                deployment = event.deployment_context
+                if event.kind != "card_play" or deployment is None or deployment.form_code != 1:
+                    continue
+                form_card_id = deployment.effective_card_global_id
+                if form_card_id is None:
+                    raise BattleEnvError("public evolution deployment lacks its exact native form identity")
+                base_card_id = deployment.played_card_global_id
+                spec = self.card_specs.get(base_card_id)
+                if spec is None or spec.evolution is None:
+                    raise BattleEnvError("public evolution deployment has no policy base-card contract")
+                previous = aliases.get(form_card_id)
+                if previous is not None and previous != base_card_id:
+                    raise BattleEnvError("native form card maps to multiple base card identities")
+                aliases[form_card_id] = base_card_id
         return aliases
 
     @staticmethod
@@ -1783,7 +1876,8 @@ class BattleEnvV1:
         )
 
     def _occupied_building_footprints(
-        self, raw: Mapping[str, Any], rich_context: _RichObservationContext | None = None
+        self, raw: Mapping[str, Any], rich_context: _RichObservationContext | None = None,
+        *, owner: int | None = None,
     ) -> tuple[tuple[OccupiedFootprintV1, ...], tuple[int, ...]]:
         """Project live native building roots into exact occupied rectangles."""
 
@@ -1831,7 +1925,7 @@ class BattleEnvV1:
                 (f"building:{resolved_card_id}:{int(item.get('objectIndex', item.get('slot', -1)))}"),
             )
         for pending in self._pending:
-            if pending.status != "queued":
+            if pending.status != "queued" or (self.delay_aware_legality and pending.action.owner != owner):
                 continue
             spec = self.card_specs.get(pending.effective_card_id)
             if spec is None or spec.kind.value != "building":
@@ -2045,10 +2139,15 @@ class BattleEnvV1:
         lanes = self._destroyed_enemy_lanes(owner, towers)
         active_tower_footprints = self._active_tower_footprints(towers)
         (occupied_building_footprints, unknown_occupied_building_ids) = self._occupied_building_footprints(
-            source, rich_context
+            source, rich_context, owner=owner
         )
         hand_by_index = {int(card["handIndex"]): card for card in player.get("hand", ())}
         pending_hand_slots = {item.hand_slot for item in pending_cards}
+        window_elixir_raw = (
+            _touch_window_elixir_raw(int(source["tick"]), effective_elixir_raw)
+            if self.delay_aware_legality else (effective_elixir_raw,)
+        )
+        slot_affordable_from_bin = {}
         slots: list[bool] = []
         masks: dict[str, Any] = {}
         reasons: dict[str, Any] = {}
@@ -2062,12 +2161,13 @@ class BattleEnvV1:
                 reasons[str(slot)] = "pending_execution"
             elif card.get("cardParameter") is None or card.get("cost") is None:
                 reasons[str(slot)] = "native_selection_unavailable"
-            elif int(card["cost"]) * 10_000 > effective_elixir_raw:
-                reasons[str(slot)] = "insufficient_elixir"
-                has_unaffordable = True
             else:
-                legal = True
-                reasons[str(slot)] = "legal"
+                cost_raw = int(card["cost"]) * 10_000
+                has_unaffordable |= cost_raw > effective_elixir_raw
+                affordable_bin = _earliest_affordable_bin(cost_raw, window_elixir_raw)
+                slot_affordable_from_bin[str(slot)] = affordable_bin
+                legal = affordable_bin is not None
+                reasons[str(slot)] = "legal" if legal else "insufficient_elixir"
             if card is not None:
                 runtime = self._hand_runtime_contract(card, form_aliases=form_aliases, owner=owner)
                 visible_card_id = int(runtime["visible_card_id"])
@@ -2119,12 +2219,16 @@ class BattleEnvV1:
             slots.append(legal)
         ability_candidates, ability_reasons = self._ability_action_candidates(owner, source, rich_context=rich_context)
         pending_ability_sources = {item.action.source_entity for item in pending_abilities}
+        ability_affordable_from_bin = {}
+        for source_entity, (state, _) in ability_candidates.items():
+            if source_entity in pending_ability_sources or state.elixir_cost is None:
+                continue
+            affordable_bin = _earliest_affordable_bin(int(round(state.elixir_cost * 10_000)), window_elixir_raw)
+            if affordable_bin is not None:
+                ability_affordable_from_bin[str(source_entity)] = affordable_bin
         ability_candidates = {
-            source_entity: candidate
-            for source_entity, candidate in ability_candidates.items()
-            if source_entity not in pending_ability_sources
-            and candidate[0].elixir_cost is not None
-            and int(round(float(candidate[0].elixir_cost) * 10_000)) <= effective_elixir_raw
+            source_entity: candidate for source_entity, candidate in ability_candidates.items()
+            if str(source_entity) in ability_affordable_from_bin
         }
         if pending_ability_sources:
             ability_reasons = {
@@ -2152,6 +2256,11 @@ class BattleEnvV1:
                 "reserved_elixir": reserved_elixir_raw / 10_000.0,
                 "effective_elixir": effective_elixir_raw / 10_000.0,
                 "pending_action_count": (len(pending_cards) + len(pending_abilities)),
+                **({
+                    "elixir_regen_per_tick": _elixir_raw_per_tick(int(source["tick"])) / 10_000.0,
+                    "touch_window_elixir": tuple(value / 10_000.0 for value in window_elixir_raw),
+                    "affordable_from_bin": {"slots": slot_affordable_from_bin, "abilities": ability_affordable_from_bin},
+                } if self.delay_aware_legality else {}),
                 "territory_source": "v15 standard rules + native-probed terrain",
                 "post_tower_pockets": "conservative captured-command bounds",
                 "building_placement": ("native tile footprint + anchor lattice + live rectangles"),
@@ -2225,7 +2334,7 @@ class BattleEnvV1:
         active_tower_footprints = self._active_tower_footprints(towers)
         placement_rich_context = self._rich_context(raw)
         (occupied_building_footprints, unknown_occupied_building_ids) = self._occupied_building_footprints(
-            raw, placement_rich_context
+            raw, placement_rich_context, owner=action.owner
         )
         placement_profile = building_placement_profile(effective_card_id) if spec.kind.value == "building" else None
         if placement_profile is not None and placement_profile.stationary_collision_rectangle:
@@ -2281,9 +2390,10 @@ class BattleEnvV1:
         hand = {int(item["handIndex"]): item for item in player.get("hand", ())}
         used_slots: set[int] = set()
         ability_count = 0
-        total_cost_raw = 0
+        touches: list[tuple[int, int, int]] = []
         planned_buildings: list[OccupiedFootprintV1] = []
-        for action in actions:
+        for index, action in enumerate(actions):
+            touch_bin = _action_touch_delay_bin(action) if self.delay_aware_legality else 0
             if action.kind == ActionKind.ACTIVATE_ABILITY:
                 ability_count += 1
                 assert action.source_entity is not None
@@ -2291,7 +2401,7 @@ class BattleEnvV1:
                 state, _key = candidates[action.source_entity]
                 if state.elixir_cost is None:
                     raise BattleEnvError("compound ability has no exact native elixir cost")
-                total_cost_raw += int(round(float(state.elixir_cost) * 10_000))
+                touches.append((touch_bin, index, int(round(state.elixir_cost * 10_000))))
                 continue
             if action.kind != ActionKind.PLAY_CARD:
                 continue
@@ -2302,7 +2412,7 @@ class BattleEnvV1:
             selected = hand[action.hand_slot]
             if selected.get("cost") is None:
                 raise BattleEnvError("compound card has no exact native cost")
-            total_cost_raw += int(selected["cost"]) * 10_000
+            touches.append((touch_bin, index, int(selected["cost"]) * 10_000))
             card_id = int(selected["cardId"])
             entry = mask.placement_masks[str(action.hand_slot)]
             effective_card_id = int(entry.get("effective_card_id", card_id))
@@ -2328,8 +2438,16 @@ class BattleEnvV1:
             for item in self._pending_abilities
             if item.status in _ABILITY_PENDING_STATUSES and item.action.owner == owner
         )
-        if total_cost_raw > max(0, int(player.get("elixirRaw", 0)) - reserved_cost_raw):
-            raise BattleEnvError("compound decision overspends elixir")
+        effective_elixir_raw = max(0, int(player.get("elixirRaw", 0)) - reserved_cost_raw)
+        window = (
+            _touch_window_elixir_raw(int(raw["tick"]), effective_elixir_raw)
+            if self.delay_aware_legality else (effective_elixir_raw,)
+        )
+        spent_raw = 0
+        for touch_bin, _index, cost_raw in sorted(touches):
+            if _earliest_affordable_bin(cost_raw, window, spent_raw=spent_raw, first_bin=touch_bin) != touch_bin:
+                raise BattleEnvError("compound decision overspends elixir")
+            spent_raw += cost_raw
 
     def _world_target(self, action: ActionV1) -> tuple[int, int]:
         assert action.target_grid is not None
@@ -2409,9 +2527,122 @@ class BattleEnvV1:
                 raise ValueError("observation_owners must contain unique owners from {0,1}")
 
         before_native_tick = int(self._raw["tick"])
+        before = self._raw
+        before_towers = self._extract_towers(before)
+        submission = self.submit_actions(actions)
+        try:
+            next(submission)
+        except StopIteration as done:
+            normalized, advance_ticks = done.value
+        else:
+            raise BattleEnvError("unexpected external submission")
+        mode = self.episode_config.render_mode
+        prefetched_rich: RichTelemetrySnapshot | None = None
+        if mode == "headless":
+            after, prefetched_rich = self._advance_headless(before, advance_ticks)
+        else:
+            self._last_advance_event = False
+            target_tick = before_native_tick + advance_ticks
+            wait_timeout = max(2.0, advance_ticks / TICKS_PER_SECOND + 2.0)
+            if self._synchronize_native_render_steps:
+                after, prefetched_rich = self._advance_synchronized_native_render(before, advance_ticks)
+            else:
+                deadline = time.monotonic() + wait_timeout
+                after = before
+                while int(after.get("tick", -1)) < target_tick:
+                    if bool(after.get("finalized", after.get("finalizedEnded", after.get("ended", False)))):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RunnerError("native-render decision interval timed out")
+                    time.sleep(0.01)
+                    after = self.native.observe()
+
+        return self.consume_observation(before, before_native_tick, before_towers, after, prefetched_rich,
+                                        output_owners, policy_features_only, record_trace, normalized, advance_ticks)
+
+    def register_card(self, action, runtime, parameter, deck_slot, form_name,
+                      before_native_tick, expected, now_ms=0):
+        """Account for an accepted command, independently of how it reached the queue."""
+        item = _PendingRecord(
+            action=action,
+            card_id=int(runtime["visible_card_id"]),
+            effective_card_id=int(runtime["effective_card_id"]),
+            native_effective_card_id=int(runtime["native_effective_card_id"]),
+            requested_native_tick=before_native_tick,
+            expected_native_tick=expected,
+            hand_slot=action.hand_slot,
+            card_parameter=parameter,
+            deck_slot=deck_slot,
+            cost=int(runtime["effective_cost"]),
+            form_code=int(runtime["form_code"]),
+            native_form_code=int(runtime["native_form_code"]),
+            form_name=form_name,
+            requested_at_ms=action.requested_at_ms or now_ms,
+            generated_at_ms=action.generated_at_ms or now_ms,
+            inference_end_ms=action.generated_at_ms or now_ms,
+        )
+        self._pending.append(item)
+        self.submitted.append(item)
+
+    @staticmethod
+    def _ability_identity(state):
+        return {
+            "source_card_id": state.attributes.get("source_card_id"),
+            "controller_slot": state.attributes.get("controller_slot"),
+            "action_data_global_id": state.attributes.get("native_action_data_global_id"),
+            "button_state": state.attributes.get("button_state"),
+            "remaining_charges_raw": state.attributes.get("remaining_charges_raw"),
+            "configured_cooldown_ms": state.cooldown_ms,
+            "max_charges": state.attributes.get("max_charges"),
+        }
+
+    def register_ability(self, action, state, entity_key, before_native_tick, expected, now_ms=0):
+        ability_spec = self.ability_specs[state.ability_id]
+        identity = self._ability_identity(state)
+        cast_ticks = int(math.ceil(float(ability_spec.cast_time_ms or 0) / TICK_MS))
+        attestation_grace_ticks = max(
+            ABILITY_ATTESTATION_MIN_GRACE_TICKS, cast_ticks + ABILITY_ATTESTATION_CAST_MARGIN_TICKS
+        )
+        item = _PendingAbilityRecord(
+            action=action,
+            ability_id=state.ability_id,
+            source_card_id=int(identity["source_card_id"]),
+            source_entity_key=entity_key,
+            controller_slot=int(identity["controller_slot"]),
+            action_data_global_id=int(identity["action_data_global_id"]),
+            before_button_state=int(identity["button_state"]),
+            before_remaining_cooldown_ms=int(state.remaining_cooldown_ms or 0),
+            before_remaining_charges_raw=int(identity["remaining_charges_raw"]),
+            before_configured_cooldown_ms=int(identity["configured_cooldown_ms"]),
+            before_max_charges=int(identity["max_charges"]),
+            requested_native_tick=before_native_tick,
+            expected_native_tick=expected,
+            attestation_deadline_native_tick=(expected + attestation_grace_ticks),
+            cost_raw=int(round(float(state.elixir_cost or 0.0) * 10_000)),
+            requested_at_ms=(action.requested_at_ms or now_ms),
+            generated_at_ms=(action.generated_at_ms or now_ms),
+            inference_end_ms=(action.generated_at_ms or now_ms),
+        )
+        self._pending_abilities.append(item)
+        self.submitted.append(item)
+
+    def discard_settled(self):
+        """Replay keeps live obligations only. Outcomes are already in the event history."""
+        self._pending[:] = [x for x in self._pending if x.status == "queued"]
+        self._pending_abilities[:] = [x for x in self._pending_abilities if x.status in _ABILITY_PENDING_STATUSES]
+
+    def submit_actions(self, actions, *, actor=None):
+        """Run the same validation and accounting on both transports.
+
+        A detached actor yields each native request and resumes with the actual
+        receipt before producing another one. It never advances the world.
+        """
+        external = actor is not None
+        owners = (actor,) if external else self.possible_agents
+        before_native_tick = int(self._raw["tick"])
         normalized: dict[int, tuple[ActionV1, ...]] = {}
         acting_owners: set[int] = set()
-        for owner in self.possible_agents:
+        for owner in owners:
             value = actions.get(owner)
             if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, Mapping)):
                 supplied_group = tuple(
@@ -2444,15 +2675,27 @@ class BattleEnvV1:
                 self._validate_compound_actions(owner, group, self._raw)
             normalized[owner] = group
 
+        # A simulated/rendered command executes after the model's touch. The
+        # accepted native receipt still owns the actual execution tick.
+        command_delay = int(getattr(self.native, "simulated_command_delay_ticks", 0))
+        if command_delay:
+            normalized = {
+                owner: tuple(
+                    replace(action, execute_offset_ticks=max(1, action.execute_offset_ticks or 1) + command_delay)
+                    if action.kind in (ActionKind.PLAY_CARD, ActionKind.ACTIVATE_ABILITY) else action
+                    for action in group
+                )
+                for owner, group in normalized.items()
+            }
+
         before = self._raw
         diagnostic_action_masks = {
             owner: self.action_mask(owner, before)
             for owner in acting_owners
             if any(action.kind == ActionKind.PLAY_CARD for action in normalized[owner])
         }
-        before_towers = self._extract_towers(before)
         now_ms = int(time.time() * 1000)
-        for owner in self.possible_agents:
+        for owner in owners:
             if owner not in acting_owners:
                 continue
             for compound_index, action in enumerate(normalized[owner]):
@@ -2475,7 +2718,7 @@ class BattleEnvV1:
                     },
                 )
 
-        for owner in self.possible_agents:
+        for owner in owners:
             if owner not in acting_owners:
                 continue
             delays = (
@@ -2487,9 +2730,9 @@ class BattleEnvV1:
             self._decision_deadline_native[owner] = before_native_tick + max(delays)
         # Wake at the first independent actor deadline.  Existing longer waits
         # remain scheduled and are not silently replaced on that wake-up.
-        advance_ticks = max(1, min(self._decision_deadline_native.values()) - before_native_tick)
+        advance_ticks = max(1, min(self._decision_deadline_native[o] for o in owners) - before_native_tick)
 
-        for owner in self.possible_agents:
+        for owner in owners:
             if owner not in acting_owners:
                 continue
             for compound_index, action in enumerate(normalized[owner]):
@@ -2497,15 +2740,7 @@ class BattleEnvV1:
                     assert action.source_entity is not None
                     candidates, _reasons = self._ability_action_candidates(action.owner, before)
                     state, entity_key = candidates[action.source_entity]
-                    runtime_identity_fields = {
-                        "source_card_id": state.attributes.get("source_card_id"),
-                        "controller_slot": state.attributes.get("controller_slot"),
-                        "action_data_global_id": state.attributes.get("native_action_data_global_id"),
-                        "button_state": state.attributes.get("button_state"),
-                        "remaining_charges_raw": state.attributes.get("remaining_charges_raw"),
-                        "configured_cooldown_ms": state.cooldown_ms,
-                        "max_charges": state.attributes.get("max_charges"),
-                    }
+                    runtime_identity_fields = self._ability_identity(state)
                     if (
                         any(
                             isinstance(value, bool) or not isinstance(value, int)
@@ -2525,7 +2760,10 @@ class BattleEnvV1:
                     ):
                         raise BattleEnvError("legal ability source drifted from its static cooldown/charge contract")
                     try:
-                        queued = self.native.queue_ability_action_at(ability_action, execute_in_ticks=execute_in)
+                        if external:
+                            queued = yield (owner, -1, 0, ability_action.object_index, ability_action.secondary_index, execute_in)
+                        else:
+                            queued = self.native.queue_ability_action_at(ability_action, execute_in_ticks=execute_in)
                     except RunnerError as error:
                         if str(error) != "could not resolve one ready native champion ability source":
                             raise
@@ -2548,32 +2786,7 @@ class BattleEnvV1:
                         )
                         continue
                     expected = int(queued["executeTick"])
-                    cast_ticks = int(math.ceil(float(ability_spec.cast_time_ms or 0) / TICK_MS))
-                    attestation_grace_ticks = max(
-                        ABILITY_ATTESTATION_MIN_GRACE_TICKS, cast_ticks + ABILITY_ATTESTATION_CAST_MARGIN_TICKS
-                    )
-                    self._pending_abilities.append(
-                        _PendingAbilityRecord(
-                            action=action,
-                            ability_id=state.ability_id,
-                            source_card_id=int(runtime_identity_fields["source_card_id"]),
-                            source_entity_key=entity_key,
-                            controller_slot=int(runtime_identity_fields["controller_slot"]),
-                            action_data_global_id=int(runtime_identity_fields["action_data_global_id"]),
-                            before_button_state=int(runtime_identity_fields["button_state"]),
-                            before_remaining_cooldown_ms=0,
-                            before_remaining_charges_raw=int(runtime_identity_fields["remaining_charges_raw"]),
-                            before_configured_cooldown_ms=int(runtime_identity_fields["configured_cooldown_ms"]),
-                            before_max_charges=int(runtime_identity_fields["max_charges"]),
-                            requested_native_tick=before_native_tick,
-                            expected_native_tick=expected,
-                            attestation_deadline_native_tick=(expected + attestation_grace_ticks),
-                            cost_raw=int(round(float(state.elixir_cost or 0.0) * 10_000)),
-                            requested_at_ms=(action.requested_at_ms or now_ms),
-                            generated_at_ms=(action.generated_at_ms or now_ms),
-                            inference_end_ms=(action.generated_at_ms or now_ms),
-                        )
-                    )
+                    self.register_ability(action, state, entity_key, before_native_tick, expected, now_ms)
                     self._emit_event(
                         tick=self._canonical_tick(before_native_tick),
                         event_type="ability_command_queued",
@@ -2602,11 +2815,16 @@ class BattleEnvV1:
                 x, y = self._world_target(action)
                 execute_in = max(1, action.execute_offset_ticks or 1)
                 hand_action = HandAction(action.owner, action.hand_slot, x, y)
-                if (
+                if external:
+                    queued = yield (owner, action.hand_slot, card_id, x, y, execute_in)
+                elif (
                     action.metadata.get("model_delay_ignored") is True
                     and self.episode_config.render_mode == "native-render"
                 ):
-                    queued = self.native.queue_hand_action_next_tick(hand_action)
+                    if command_delay:
+                        queued = self.native.queue_hand_action_next_tick(hand_action, execute_in_ticks=execute_in)
+                    else:
+                        queued = self.native.queue_hand_action_next_tick(hand_action)
                 elif action.metadata.get("native_command_age_ticks") is not None:
                     # The renderer continues during inference.  Policy offsets
                     # describe time since the decision observation, so do not
@@ -2680,26 +2898,9 @@ class BattleEnvV1:
                         },
                     },
                 )
-                self._pending.append(
-                    _PendingRecord(
-                        action=diagnostic_action,
-                        card_id=card_id,
-                        effective_card_id=int(runtime["effective_card_id"]),
-                        native_effective_card_id=int(runtime["native_effective_card_id"]),
-                        requested_native_tick=before_native_tick,
-                        expected_native_tick=expected,
-                        hand_slot=action.hand_slot,
-                        card_parameter=int(queued["cardParameter"]),
-                        deck_slot=int(queued["deckSlot"]),
-                        cost=int(queued["cost"]),
-                        form_code=int(runtime["form_code"]),
-                        native_form_code=int(runtime["native_form_code"]),
-                        form_name=str(queued["formName"]),
-                        requested_at_ms=action.requested_at_ms or now_ms,
-                        generated_at_ms=action.generated_at_ms or now_ms,
-                        inference_end_ms=action.generated_at_ms or now_ms,
-                    )
-                )
+                self.register_card(diagnostic_action, runtime, int(queued["cardParameter"]),
+                                   int(queued["deckSlot"]), str(queued["formName"]),
+                                   before_native_tick, expected, now_ms)
                 self._emit_event(
                     tick=self._canonical_tick(before_native_tick),
                     event_type="card_form_command_queued",
@@ -2729,30 +2930,23 @@ class BattleEnvV1:
                     },
                 )
 
-        mode = self.episode_config.render_mode
-        prefetched_rich: RichTelemetrySnapshot | None = None
-        if mode == "headless":
-            after, prefetched_rich = self._advance_headless(before, advance_ticks)
-        else:
-            self._last_advance_event = False
-            target_tick = before_native_tick + advance_ticks
-            wait_timeout = max(2.0, advance_ticks / TICKS_PER_SECOND + 2.0)
-            if self._synchronize_native_render_steps:
-                after, prefetched_rich = self._advance_synchronized_native_render(before, advance_ticks)
-            else:
-                deadline = time.monotonic() + wait_timeout
-                after = before
-                while int(after.get("tick", -1)) < target_tick:
-                    if bool(after.get("finalized", after.get("finalizedEnded", after.get("ended", False)))):
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RunnerError("native-render decision interval timed out")
-                    time.sleep(0.01)
-                    after = self.native.observe()
+        return normalized, advance_ticks
 
+    def ingest_capture(self, actor):
+        """Consume an already advanced world without fabricating a WAIT."""
+        before = self._raw
+        self._last_advance_event = False
+        observations, *_ = self.consume_observation(
+            before, int(before["tick"]), self._extract_towers(before), None, None,
+            (actor,), True, False, {}, 0)
+        return observations[actor]
+
+    def consume_observation(self, before, before_native_tick, before_towers, after, prefetched_rich,
+                            output_owners, policy_features_only, record_trace, normalized, advance_ticks):
         if prefetched_rich is None:
             after, prefetched_rich = self._atomic_observation_pair()
 
+        self.submitted.clear()
         self._raw = dict(after)
         self._invalidate_rich_cache()
         if prefetched_rich is not None:
@@ -2921,6 +3115,9 @@ class BattleEnvV1:
         supplies their public plays, including spells without durable entities.
         """
 
+        replay_plays = getattr(self.native, "replay_public_card_plays", None)
+        if replay_plays is not None:
+            return replay_plays(int(self._raw["tick"]))
         if not getattr(self.native, "public_card_play_events_from_combat_ring", False):
             return ()
         envelope = rich_context.snapshot.combat_events
@@ -4565,7 +4762,11 @@ class BattleEnvV1:
     def _pending_for(self, owner: int | None) -> tuple[PendingActionV1, ...]:
         return tuple(
             PendingActionV1(
-                action=item.action,
+                action=(
+                    replace(item.action, card_id=item.card_id)
+                    if self.delay_aware_legality and isinstance(item, _PendingRecord) and item.action.card_id is None
+                    else item.action
+                ),
                 requested_tick=self._canonical_tick(item.requested_native_tick),
                 expected_execution_tick=self._canonical_tick(item.expected_native_tick),
                 generated_at_ms=item.generated_at_ms,
@@ -4685,7 +4886,9 @@ class BattleEnvV1:
             events=visible_events,
             opponent_belief=(None if policy_features_only or owner is None else self._belief(owner, tick)),
             action_mask=action_mask,
-            pending_actions=(() if policy_features_only else self._pending_for(owner)),
+            pending_actions=(
+                self._pending_for(owner) if self.delay_aware_legality or not policy_features_only else ()
+            ),
             terminal=terminal,
             native_digest=None,
             ruleset_id=None if policy_features_only else self.ruleset_id,

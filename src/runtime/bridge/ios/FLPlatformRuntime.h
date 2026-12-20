@@ -68,6 +68,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)queueActionGeneration:(int64_t)generation
                                 observedTick:(int64_t)observedTick
                                      dueTick:(int64_t)dueTick
+                                    relative:(BOOL)relative
                                    handIndex:(int64_t)handIndex
                                 cardGlobalId:(int64_t)cardGlobalId
                                            x:(int64_t)x
@@ -231,6 +232,7 @@ typedef BOOL (*FLProbeDispatchFunction)(const char *command, char *response, siz
 - (nullable NSString *)queueActionGeneration:(int64_t)generation
                                 observedTick:(int64_t)observedTick
                                      dueTick:(int64_t)dueTick
+                                    relative:(BOOL)relative
                                    handIndex:(int64_t)handIndex
                                 cardGlobalId:(int64_t)cardGlobalId
                                            x:(int64_t)x
@@ -250,6 +252,9 @@ typedef BOOL (*FLProbeDispatchFunction)(const char *command, char *response, siz
 /// (borrowed: the recurrent owner retains its own reference, and the matching
 /// abortBattleForGeneration releases it under the GIL).
 - (void)beginBattleForGeneration:(int64_t)generation lease:(void *_Nullable)lease;
+- (BOOL)beginBattleForGeneration:(int64_t)generation
+                         lease:(void *_Nullable)lease
+                   bindingJSON:(nullable NSString *)bindingJSON;
 
 /// Android RecurrentPolicySession.abortBattle (RecurrentPolicySession.java:206-217):
 /// only the generation that is still current is aborted; a superseded task

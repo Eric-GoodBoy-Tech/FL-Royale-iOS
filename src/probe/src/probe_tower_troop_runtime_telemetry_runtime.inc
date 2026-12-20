@@ -107,7 +107,13 @@ struct TowerRuntimeCapture {
       :generation(g),state_epoch(e),tick(t),count(1),objects(&source) {}
 };
 
-dagger_post_action::State g_dagger_state;
+struct DaggerEvents {
+  dagger_post_action::State dagger_state;
+};
+DaggerEvents &daggerEvents() {
+  static ::crprobe::replay::WorldLocal<DaggerEvents> worlds;
+  return worlds.get();
+}
 using DaggerOriginal = std::uint64_t(*)(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t);
 std::atomic<DaggerOriginal> g_dagger_original_init{nullptr}, g_dagger_original_tick{nullptr};
 std::atomic<DaggerOriginal> g_chef_original_init{nullptr}, g_chef_original_tick{nullptr};
@@ -160,11 +166,17 @@ struct TowerTroopRuntimeRingSlot {
   TowerTroopRuntimeRecord record;
 };
 
-TowerTroopRuntimeRingSlot g_tower_troop_runtime_ring[kTowerTroopRuntimeCapacity];
-std::atomic<std::uint64_t> g_tower_troop_runtime_next_sequence{1};
-std::atomic<std::uint64_t> g_tower_troop_runtime_generation{0};
-std::atomic<std::uint64_t> g_tower_troop_runtime_state_epoch{0};
-std::atomic<std::uint64_t> g_tower_troop_runtime_rejected_count{0};
+struct TowerEvents {
+  TowerTroopRuntimeRingSlot ring[kTowerTroopRuntimeCapacity];
+  std::atomic<std::uint64_t> next_sequence{1};
+  std::atomic<std::uint64_t> generation{0};
+  std::atomic<std::uint64_t> state_epoch{0};
+  std::atomic<std::uint64_t> rejected_count{0};
+};
+TowerEvents &towerEvents() {
+  static ::crprobe::replay::WorldLocal<TowerEvents> worlds;
+  return worlds.get();
+}
 std::atomic<bool> g_tower_troop_runtime_hooks_attested{false};
 std::atomic<bool> g_tower_troop_runtime_hooks_installed{false};
 bool g_tower_troop_runtime_native_hooks_installed = false;
@@ -172,11 +184,11 @@ bool g_tower_troop_runtime_native_hooks_installed = false;
 // Android 62-69: identity + counters reset, every slot is unpublished. The
 // sequence counter is deliberately NOT reset (same as the Android ring).
 void begin_tower_troop_runtime_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
-  g_tower_troop_runtime_generation.store(generation, std::memory_order_release);
-  g_tower_troop_runtime_state_epoch.store(state_epoch, std::memory_order_release);
-  g_tower_troop_runtime_rejected_count.store(0, std::memory_order_release);
-  for (TowerTroopRuntimeRingSlot &slot : g_tower_troop_runtime_ring) {
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
+  towerEvents().generation.store(generation, std::memory_order_release);
+  towerEvents().state_epoch.store(state_epoch, std::memory_order_release);
+  towerEvents().rejected_count.store(0, std::memory_order_release);
+  for (TowerTroopRuntimeRingSlot &slot : towerEvents().ring) {
     slot.published_sequence.store(0, std::memory_order_release);
   }
 }
@@ -184,10 +196,10 @@ void begin_tower_troop_runtime_epoch(std::uint64_t generation, std::uint64_t sta
 // Android 71-78: a fixed ring, one slot per published sequence. There is no
 // per-object replacement; readers de-duplicate by source object (270-340).
 void publish_tower_troop_runtime(TowerTroopRuntimeRecord record) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
-  const std::uint64_t sequence = g_tower_troop_runtime_next_sequence.fetch_add(1, std::memory_order_acq_rel);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
+  const std::uint64_t sequence = towerEvents().next_sequence.fetch_add(1, std::memory_order_acq_rel);
   record.sequence = sequence;
-  TowerTroopRuntimeRingSlot &slot = g_tower_troop_runtime_ring[(sequence - 1) % kTowerTroopRuntimeCapacity];
+  TowerTroopRuntimeRingSlot &slot = towerEvents().ring[(sequence - 1) % kTowerTroopRuntimeCapacity];
   slot.published_sequence.store(0, std::memory_order_release);
   slot.record = record;
   slot.published_sequence.store(sequence, std::memory_order_release);
@@ -210,8 +222,8 @@ bool capture_tower_troop_runtime_common(const TowerRuntimeCapture &capture, cons
   if (capture.tick < 0) return false;
   const std::uint64_t generation = static_cast<std::uint64_t>(capture.generation);
   const std::uint64_t state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
-  if (generation != g_tower_troop_runtime_generation.load(std::memory_order_acquire) ||
-      state_epoch != g_tower_troop_runtime_state_epoch.load(std::memory_order_acquire)) {
+  if (generation != towerEvents().generation.load(std::memory_order_acquire) ||
+      state_epoch != towerEvents().state_epoch.load(std::memory_order_acquire)) {
     return false;
   }
   if (object.address == 0) return false;
@@ -301,7 +313,7 @@ void capture_dagger_runtime(const TowerRuntimeCapture &capture, const ObjectView
       !telemetry_read_i32(object.address + elapsed_offset, &recharge_elapsed_ms) ||
       static_data != preliminary_data || charge_count < 0 || charge_count > max_charge_count ||
       recharge_elapsed_ms < 0 || recharge_elapsed_ms > recharge_duration_ms) {
-    g_tower_troop_runtime_rejected_count.fetch_add(1, std::memory_order_relaxed);
+    towerEvents().rejected_count.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   record.kind = TowerTroopRuntimeKind::DaggerDuchess;
@@ -342,7 +354,7 @@ void capture_chef_runtime(const TowerRuntimeCapture &capture, const ObjectView &
     return;
   }
   if (contribution_base != 23000 || start_delay_duration_ms != 7000) {
-    g_tower_troop_runtime_rejected_count.fetch_add(1, std::memory_order_relaxed);
+    towerEvents().rejected_count.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   std::int32_t start_delay_remaining_ms = 0, cooking_contribution = 0, throw_delay_remaining_ms = 0;
@@ -357,7 +369,7 @@ void capture_chef_runtime(const TowerRuntimeCapture &capture, const ObjectView &
                                  throw_delay_remaining_ms >= 0;
   if (start_delay_remaining_ms < 0 || start_delay_remaining_ms > start_delay_duration_ms ||
       cooking_contribution < 0 || contribution_needed <= 0 || !throw_delay_valid) {
-    g_tower_troop_runtime_rejected_count.fetch_add(1, std::memory_order_relaxed);
+    towerEvents().rejected_count.fetch_add(1, std::memory_order_relaxed);
     return;
   }
 
@@ -413,7 +425,7 @@ void capture_chef_runtime(const TowerRuntimeCapture &capture, const ObjectView &
     if (!target_validated ||
         (target_present && (throw_delay_remaining_ms == kChefTargetlessThrowDelay ||
                             target_owner != source_owner || target_handle <= 0))) {
-      g_tower_troop_runtime_rejected_count.fetch_add(1, std::memory_order_relaxed);
+      towerEvents().rejected_count.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     if (target_present) target_native_object_id = static_cast<std::uint32_t>(target_native_id);
@@ -448,12 +460,12 @@ void dagger_capture_after_original(const dagger_post_action::Token& token,std::u
 extern "C" std::uint64_t crprobe_dagger_init(std::uint64_t a0,std::uint64_t a1,std::uint64_t a2,std::uint64_t a3) {
   const auto original=g_dagger_original_init.load(std::memory_order_acquire);
   if (!original) std::abort(); // nonzero slot is published only AFTER original
-  return g_dagger_state.run(original,dagger_capture_after_original,a0,a1,a2,a3);
+  return daggerEvents().dagger_state.run(original,dagger_capture_after_original,a0,a1,a2,a3);
 }
 extern "C" std::uint64_t crprobe_dagger_tick(std::uint64_t a0,std::uint64_t a1,std::uint64_t a2,std::uint64_t a3) {
   const auto original=g_dagger_original_tick.load(std::memory_order_acquire);
   if (!original) std::abort();
-  return g_dagger_state.run(original,dagger_capture_after_original,a0,a1,a2,a3);
+  return daggerEvents().dagger_state.run(original,dagger_capture_after_original,a0,a1,a2,a3);
 }
 
 // CU-000395/398/399: same full-entry contract for Chef. The cave/slot rows
@@ -477,12 +489,12 @@ void chef_capture_after_original(const dagger_post_action::Token& token,std::uin
 extern "C" std::uint64_t crprobe_chef_init(std::uint64_t a0,std::uint64_t a1,std::uint64_t a2,std::uint64_t a3) {
   const auto original=g_chef_original_init.load(std::memory_order_acquire);
   if (!original) std::abort(); // nonzero slot is published only AFTER original
-  return g_dagger_state.run(original,chef_capture_after_original,a0,a1,a2,a3);
+  return daggerEvents().dagger_state.run(original,chef_capture_after_original,a0,a1,a2,a3);
 }
 extern "C" std::uint64_t crprobe_chef_tick(std::uint64_t a0,std::uint64_t a1,std::uint64_t a2,std::uint64_t a3) {
   const auto original=g_chef_original_tick.load(std::memory_order_acquire);
   if (!original) std::abort();
-  return g_dagger_state.run(original,chef_capture_after_original,a0,a1,a2,a3);
+  return daggerEvents().dagger_state.run(original,chef_capture_after_original,a0,a1,a2,a3);
 }
 
 // The public installed bit is derived from four verified bindings, never from
@@ -554,8 +566,8 @@ bool chef_publish(const EngineImage& image) {
 }
 
 bool dagger_bind_and_begin(const MatchState& owner) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
-  g_dagger_state.reset();
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
+  daggerEvents().dagger_state.reset();
   g_dagger_runtime_installed=false;
   g_chef_runtime_installed=false;
   g_tower_troop_runtime_hooks_installed.store(false, std::memory_order_release);
@@ -604,11 +616,11 @@ bool dagger_bind_and_begin(const MatchState& owner) {
   // E13/CU-000391: the load boundary already began this generation. Do not
   // clear a same-identity ring on a rebind (D09); only a real identity change
   // starts a new epoch.
-  if (g_tower_troop_runtime_generation.load(std::memory_order_acquire)!=owner.generation ||
-      g_tower_troop_runtime_state_epoch.load(std::memory_order_acquire)!=owner.state_epoch) {
+  if (towerEvents().generation.load(std::memory_order_acquire)!=owner.generation ||
+      towerEvents().state_epoch.load(std::memory_order_acquire)!=owner.state_epoch) {
     begin_tower_troop_runtime_epoch(owner.generation,owner.state_epoch);
   }
-  g_dagger_state.begin({owner.manager,owner.world,owner.generation,owner.state_epoch});
+  daggerEvents().dagger_state.begin({owner.manager,owner.world,owner.generation,owner.state_epoch});
   g_dagger_runtime_installed=true;
   if (chef==TowerCarrierPresence::Verified && !chef_publish(image)) return false;
   refresh_tower_runtime_installed();
@@ -620,11 +632,11 @@ bool dagger_bind_and_begin(const MatchState& owner) {
 bool latest_tower_troop_runtime(std::uint64_t generation, std::uint64_t state_epoch,
                                 std::int32_t observation_tick, std::uint32_t source_native_object_id,
                                 TowerTroopRuntimeRecord *result) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   if (result == nullptr || source_native_object_id == 0) return false;
   bool found = false;
   TowerTroopRuntimeRecord latest;
-  for (TowerTroopRuntimeRingSlot &slot : g_tower_troop_runtime_ring) {
+  for (TowerTroopRuntimeRingSlot &slot : towerEvents().ring) {
     const std::uint64_t sequence_before = slot.published_sequence.load(std::memory_order_acquire);
     if (sequence_before == 0) continue;
     const TowerTroopRuntimeRecord candidate = slot.record;
@@ -647,11 +659,11 @@ bool latest_tower_troop_runtime(std::uint64_t generation, std::uint64_t state_ep
 // SAME capture before writing JSON. The source entity is not an Action.
 // No native read, Action execution, or record publication occurs here.
 void snapshot_tower_troop_runtime(Capture &capture) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   const auto generation = static_cast<std::uint64_t>(capture.generation);
   const auto state_epoch = static_cast<std::uint64_t>(capture.state_epoch);
-  const bool identity = generation == g_tower_troop_runtime_generation.load(std::memory_order_acquire) &&
-                        state_epoch == g_tower_troop_runtime_state_epoch.load(std::memory_order_acquire);
+  const bool identity = generation == towerEvents().generation.load(std::memory_order_acquire) &&
+                        state_epoch == towerEvents().state_epoch.load(std::memory_order_acquire);
   for (std::uint32_t index = 0; index < capture.count; ++index) {
     ObjectView &object = capture.objects[index];
     object.tower_record_present = false;
@@ -697,12 +709,12 @@ void snapshot_tower_troop_runtime(Capture &capture) {
 std::size_t latest_tower_troop_runtimes(std::uint64_t generation, std::uint64_t state_epoch,
                                         std::int32_t observation_tick, TowerTroopRuntimeRecord *output,
                                         std::size_t capacity) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   if (output == nullptr || capacity == 0 || observation_tick < 0) return 0;
   const std::size_t bounded = capacity < kMaxStoredTowerTroopRuntimes ? capacity : kMaxStoredTowerTroopRuntimes;
   std::uint64_t latest_sequences[kMaxStoredTowerTroopRuntimes] = {};
   std::size_t count = 0;
-  for (TowerTroopRuntimeRingSlot &slot : g_tower_troop_runtime_ring) {
+  for (TowerTroopRuntimeRingSlot &slot : towerEvents().ring) {
     const std::uint64_t sequence_before = slot.published_sequence.load(std::memory_order_acquire);
     if (sequence_before == 0) continue;
     const TowerTroopRuntimeRecord candidate = slot.record;
@@ -752,7 +764,7 @@ StoredTowerTroopRuntimeState stored_tower_troop_runtime_state(const TowerTroopRu
 // Android 360-369.
 std::size_t copy_tower_troop_runtime_snapshot(std::uint64_t generation, std::uint64_t state_epoch, std::int32_t tick,
                                               StoredTowerTroopRuntimeState *output, std::size_t capacity) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   if (output == nullptr) return 0;
   TowerTroopRuntimeRecord records[kMaxStoredTowerTroopRuntimes];
   const std::size_t count = latest_tower_troop_runtimes(generation, state_epoch, tick, records, capacity);
@@ -763,7 +775,7 @@ std::size_t copy_tower_troop_runtime_snapshot(std::uint64_t generation, std::uin
 // Android 372-401.
 void restore_tower_troop_runtime_snapshot(std::uint64_t generation, std::uint64_t state_epoch, std::int32_t tick,
                                           const StoredTowerTroopRuntimeState *states, std::size_t count) {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   if (states == nullptr || count > kMaxStoredTowerTroopRuntimes || generation == 0 || state_epoch == 0 || tick < 0) {
     return;
   }

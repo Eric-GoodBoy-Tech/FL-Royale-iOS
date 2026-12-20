@@ -32,6 +32,16 @@ CARD_RUNTIME_FEATURE_NAMES = (
     "unknown_opponent_card_fraction",
 )
 
+PENDING_CARD_RUNTIME_FEATURE_NAMES = (
+    "pending_execution",
+    "pending_ticks_remaining_over_20",
+    "pending_target_x_over_board_width",
+    "pending_target_y_over_board_height",
+    "ability_pending",
+)
+PENDING_CARD_RUNTIME_WIDTH = len(CARD_RUNTIME_FEATURE_NAMES) + len(PENDING_CARD_RUNTIME_FEATURE_NAMES)
+PENDING_TICKS_REMAINING_FEATURE_INDEX = len(CARD_RUNTIME_FEATURE_NAMES) + 1
+
 TOWER_FEATURE_NAMES = (
     "hitpoints_ratio",
     "shield_over_max_hitpoints",
@@ -255,6 +265,8 @@ class ModelConfigV4:
     card_static_dim: int = len(CARD_STATIC_FEATURE_NAMES)
     card_mechanic_dim: int = len(CARD_MECHANIC_FEATURE_NAMES)
     card_runtime_feature_dim: int = len(CARD_RUNTIME_FEATURE_NAMES)
+    neutralize_pending_ticks_remaining: bool = True
+    delay_aware_legality: bool = False
     tower_feature_dim: int = len(TOWER_FEATURE_NAMES)
     child_feature_dim: int = len(CHILD_FEATURE_NAMES)
     group_feature_dim: int = len(GROUP_FEATURE_NAMES)
@@ -330,10 +342,11 @@ class ModelConfigV4:
             raise ValueError("group_dim and token_dim must match")
         if self.token_dim % self.attention_heads:
             raise ValueError("token_dim must be divisible by attention_heads")
+        if self.card_runtime_feature_dim not in (len(CARD_RUNTIME_FEATURE_NAMES), PENDING_CARD_RUNTIME_WIDTH):
+            raise ValueError("V4 card runtime width is not a supported policy contract")
         frozen_widths = {
             "card_static_dim": len(CARD_STATIC_FEATURE_NAMES),
             "card_mechanic_dim": len(CARD_MECHANIC_FEATURE_NAMES),
-            "card_runtime_feature_dim": len(CARD_RUNTIME_FEATURE_NAMES),
             "tower_feature_dim": len(TOWER_FEATURE_NAMES),
             "child_feature_dim": len(CHILD_FEATURE_NAMES),
             "group_feature_dim": len(GROUP_FEATURE_NAMES),

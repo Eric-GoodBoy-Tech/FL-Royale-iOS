@@ -36,6 +36,15 @@
       "description": "出猪更保守",
       "source_checkpoint": "2_6hog_expert/hog26-specialist2.pt",
       "source_sha256": "dcd4f272f7c2277c32a6008a489d2995bf4d507a80053ac04140673d43976186"
+    },
+    {
+      "id": "everlight",
+      "label": "Everlight",
+      "description": "判断在途卡牌，出牌和技能延迟生效",
+      "source_checkpoint": "Everlight/v15-general-il100-kl5e-2-v80.pt",
+      "source_sha256": "39e3a6e9929227aea0ad9841c5aa050ac10fa0061b8aa969708331a0f73adf12",
+      "tensor_schema": "production_tensor_schema_everlight_fullshape_uint8.json",
+      "tensor_binding": "binding_everlight_fullshape_uint8.json"
     }
   ]
 }

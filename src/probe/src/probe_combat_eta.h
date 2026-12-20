@@ -140,6 +140,7 @@ using RuntimeTelemetrySiblingBegin = void (*)(std::uint64_t, std::uint64_t);
 void eta_set_runtime_telemetry_sibling_begin(RuntimeTelemetrySiblingBegin);
 // Android load hook cr_replay_probe.cpp:8525-8528: closes combat and runs the
 // five sibling begins with the predicted identity, before the combat half.
+bool eta_bind_analysis_world(void *manager, std::uint32_t generation);
 bool eta_begin_runtime_telemetry_epoch_pending(const MatchState&);
 bool eta_begin_runtime_telemetry_epoch(const MatchState&,char*,std::size_t);
 // cold_player_scene.inc:141 (`begin_runtime_telemetry_epoch(manager,

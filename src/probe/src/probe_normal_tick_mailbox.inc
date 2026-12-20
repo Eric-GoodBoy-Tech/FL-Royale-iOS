@@ -68,9 +68,9 @@ inline bool build_normal_tick_atomic_json_locked(void *manager, std::uint64_t ge
   response[0] = '\0';
   const int header = std::snprintf(
       response, response_size,
-      "{\"ok\":true,\"schema\":\"%s\",\"atomic\":true,\"source\":\"normal-player\","
+      "{\"ok\":true,\"schema\":\"%s\",\"atomic\":true,\"source\":\"%s\","
       "\"maxObjects\":%d,\"generation\":%llu,\"tick\":%d,\"ordinary\":",
-      kSchema, hooks.max_observed_objects,
+      kSchema, hooks.source, hooks.max_observed_objects,
       static_cast<unsigned long long>(generation), expected_tick);
   if (header < 0 || static_cast<std::size_t>(header) >= response_size) return false;
   std::size_t used = static_cast<std::size_t>(header);

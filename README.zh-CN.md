@@ -2,13 +2,11 @@
 
 [English](README.md) · 简体中文
 
-[FL Royale] 1.8-r1 的 iOS 移植版。在大厅选一个 AI，就可以离线打一局。
-
-仓库里有移植源码和可以独立构建的组件。完整 App 由作者单独打包。
+[FL Royale] 1.8-r1 的 iOS 移植版。选一个 AI 对手离线对战。打完可以回看录像、对比 AI 的出牌建议，也可以接管对局，试试其他打法。
 
 ## 下载与安装
 
-到 [Releases] 下载成品安装套件和配套 runtime。安装指南是套件里的 `README.md`，里面有签名、安装和导入 runtime 的步骤。想让 Agent 帮忙的话，可以直接复制下面这段。
+到 [Releases] 下载最新安装套件，里面已包含运行资源。按套件内的 README 签名和安装，或把下面的提示词交给 Agent。
 
 <details>
 <summary>复制给 Agent</summary>
@@ -16,7 +14,7 @@
 ```text
 帮我下载 FL Royale iOS，默认装成品。
 
-装成品。到 https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases 找安装套件和配套 runtime。告诉我文件名和总大小，问我要不要下载。下好后核对 SHA-256，再看套件里的 README.md。告诉我准备装到哪台 iPhone，问我要不要装，再开始签名和安装。
+装成品。到 https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases 找最新安装套件和 SHA256SUMS.txt。告诉我文件名和总大小，问我要不要下载。下好后核对 SHA-256，再看套件里的 README.md。告诉我准备装到哪台 iPhone，问我要不要装，再开始签名和安装。
 
 拿源码。先问我，再用 git clone https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS.git 下载。依赖下载和构建命令都在 README.zh-CN.md 的「从源码构建」一节。需要补装工具时也先问我。
 ```
@@ -25,7 +23,9 @@
 
 ## 从源码构建
 
-需要一台装有 Xcode 和 CMake 3.22 或更新版本的 Mac。[下载 Xcode] · [下载 CMake]
+构建完整的 iPhone App，请看[产品构建指南](BUILD-PRODUCT.md)。
+
+下面是独立组件和测试的构建步骤。需要一台装有 Xcode 和 CMake 3.22 或更新版本的 Mac。[下载 Xcode] · [下载 CMake]
 
 ```sh
 git clone https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS.git
@@ -63,8 +63,6 @@ cmake --build ../flroyale-build-ios
 同一次配置中设置 `FLROYALE_ONNXRUNTIME_FRAMEWORK`，即可构建 `libflroyale_ort_bridge.a`。路径要指向适合目标平台的 `onnxruntime.framework` 切片，其中需包含 C API 头文件。模型和张量配置由链接桥接库的 App 提供。
 
 [Python macOS 版] · [Python iOS 版] · [ONNX Runtime iOS 版]
-
-`src/probe/` 里与特定客户端绑定的代码，以及 `src/runtime/python/` 里的 Python 模块也可以阅读。上面的命令构建独立组件和可选的桥接库。
 
 ## 许可证
 

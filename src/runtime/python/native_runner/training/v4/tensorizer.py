@@ -19,7 +19,9 @@ from firstlight_numpy import Tensor
 
 from ...arena import WORLD_HEIGHT, WORLD_WIDTH, native_building_footprint
 from ...building_placement_profiles import building_placement_profile
+from ...cr_native_env import COMMAND_EXECUTION_DELAY_TICKS
 from ...contracts import (
+    ActionKind,
     AbilityRuntimeStateV1,
     AbilityPhase,
     AttackPhase,
@@ -50,7 +52,12 @@ from .catalog import (
     UNKNOWN_CARD_VOCAB_ID,
     UNKNOWN_ENTITY_ARCHETYPE_VOCAB_ID,
 )
-from .config import ModelConfigV4, UNIVERSAL_OBSERVATION_VERSION
+from .config import (
+    PENDING_CARD_RUNTIME_WIDTH,
+    PENDING_TICKS_REMAINING_FEATURE_INDEX,
+    ModelConfigV4,
+    UNIVERSAL_OBSERVATION_VERSION,
+)
 from .decoding import candidate_uid_v4
 from .grouping import CausalGroupV4, build_causal_groups
 from .native_actions import MIRROR_CARD_ID, ability_runtime_contract, mirror_play_runtime_contract
@@ -71,6 +78,7 @@ from .tensors import (
     EventSetV4,
     EFFECT_PARENT_CHILD,
     EFFECT_PARENT_TOWER,
+    GATE_ACT,
     GATE_WAIT,
     PreviousActionV4,
     RelationEdgesV4,
@@ -425,6 +433,30 @@ class UniversalObservationTensorizerV4:
             action_mask=torch.zeros(1, 2, dtype=torch.bool),
         )
 
+    def record_submissions(self, actions):
+        """Encode accepted native actions, including plays absent from the current candidate set."""
+        previous = self._empty_previous_action()
+        count = min(len(actions), self.config.max_micro_actions)
+        previous.gate[0] = GATE_ACT if count else GATE_WAIT
+        previous.micro_action_count[0] = count
+        for step, item in enumerate(actions[:count]):
+            action, visible, effective, form, position = item
+            previous.visible_card_vocab_id[0, step] = self._vocab_id(visible, context="submitted card")
+            previous.effective_card_vocab_id[0, step] = self._vocab_id(effective, context="submitted form")
+            previous.effective_form[0, step] = form
+            previous.action_mask[0, step] = True
+            previous.delay_offset_bin[0, step] = int(action.metadata.get("policy_delay_offset_bin", 0))
+            if action.kind == ActionKind.PLAY_CARD:
+                previous.variant[0, step] = CANDIDATE_DEPLOY
+                x, y = self.perspective.action_to_model(action).target_grid
+                previous.target_cell[0, step] = y * self.config.board_width + x
+            else:
+                previous.variant[0, step] = CANDIDATE_ABILITY
+                previous.ability_vocab_id[0, step] = self.ability_catalog.vocab_id(action.ability_id)
+                previous.source_position[0, step] = self._tile_position(position)
+                previous.source_mask[0, step] = True
+        self._previous_action = previous
+
     def record_action(
         self, sequence: ActionSequenceV4, batch: UniversalSemanticBatchV4, *, row: int = 0, validate: bool = True
     ) -> None:
@@ -672,7 +704,47 @@ class UniversalObservationTensorizerV4:
             features[10] = float(public_ability.ready)
             features[11] = _finite(public_ability.cooldown_remaining_ms, 30_000.0)
             features[12] = _finite(public_ability.remaining_charges, 4.0)
+        if owner == self.actor_owner and self.config.card_runtime_feature_dim == PENDING_CARD_RUNTIME_WIDTH:
+            self._pending_card_features(observation, card_id=card_id, features=features)
+            if self.config.neutralize_pending_ticks_remaining:
+                features[PENDING_TICKS_REMAINING_FEATURE_INDEX] = 0.0
         return features
+
+    def _pending_card_features(self, observation: ObservationV1, *, card_id: int, features: list[float]) -> None:
+        """Expose the actor's own in-flight command for this card token.
+
+        The policy submitted the touch itself, so it may know what is coming:
+        the pending card or ability, where it lands, and how many ticks remain
+        until the battle executes it.  ``pending_actions`` is already filtered
+        to the actor, so an opponent's touch never reaches these features.
+        """
+
+        ability_ids = self.ability_ids_by_card.get(card_id, frozenset())
+        for pending in observation.pending_actions:
+            action = pending.action
+            if action.owner != self.actor_owner:
+                raise ValueError("pending action of another owner leaked into the actor observation")
+            remaining = max(0, int(pending.expected_execution_tick) - int(observation.tick))
+            if action.kind is ActionKind.PLAY_CARD:
+                if action.card_id != card_id:
+                    continue
+                model_action = self.perspective.action_to_model(action)
+                if model_action.target_grid is None:
+                    raise ValueError("pending card play has no GRID target")
+                x, y = model_action.target_grid
+                features[16] = 1.0
+                features[17] = _finite(remaining, float(COMMAND_EXECUTION_DELAY_TICKS))
+                features[18] = float(x) / max(1, self.config.board_width - 1)
+                features[19] = float(y) / max(1, self.config.board_height - 1)
+            elif action.kind is ActionKind.ACTIVATE_ABILITY:
+                if action.ability_id is not None:
+                    matches = action.ability_id in ability_ids
+                else:
+                    state = self._ability_state_by_source_entity.get(int(action.source_entity or -1))
+                    matches = state is not None and state.ability_id in ability_ids
+                if matches:
+                    features[20] = 1.0
+                    features[17] = _finite(remaining, float(COMMAND_EXECUTION_DELAY_TICKS))
 
     def _own_card_runtime_form(self, observation: ObservationV1, card_id: int) -> int:
         player = next(item for item in observation.players if item.owner == self.actor_owner)

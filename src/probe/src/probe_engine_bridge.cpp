@@ -1,6 +1,7 @@
 // Includes code adapted from FL Royale and FirstLight CR (Apache-2.0).
 // Modified for the FL Royale iOS port.
 
+#include "probe_review_scope.h"
 #include "combat_original_json.h"
 #include "probe_observe_entities.h"
 #include "probe_native_runtime_views.h"
@@ -48,6 +49,7 @@
 #include "probe_scheduled_state.h"  // CU-000141/149: scheduled replay mode identity (host-testable)
 #include "probe_local_state.h"
 #include "probe_local_session.h"  // RT-02: LocalEventDeltaScope + session capture twins
+#include "probe_replay.h"
 #include "probe_battle_picker_bridge.h"
 #include "probe_attestation.h"
 #include "probe_server.h"  // G-55: server_port() for the engine-instance snapshot
@@ -7535,6 +7537,21 @@ static bool probe_native_step_rebind_owner(const NativeStepOwner &expected, cons
   return true;
 }
 
+void *replay::analysis_root(const char *json) {
+  const char *reason = "";
+  return probe_parse_json_text(json, &reason);
+}
+
+void replay::release_analysis_root(void *root) { probe_release_json_object(root); }
+
+bool replay::begin_observation(void *manager, std::uint32_t generation) {
+  MatchState pending{};
+  pending.valid = true;
+  pending.manager = reinterpret_cast<std::uint64_t>(manager);
+  pending.generation = pending.state_epoch = generation;
+  return eta_begin_runtime_telemetry_epoch_pending(pending);
+}
+
 // A zero slot runs the stock continuation without entering this callback.
 // On a published carrier, every outer stock step owns both probe boundaries.
 extern "C" std::uint64_t crprobe_native_step_entry(std::uint64_t manager) {
@@ -7543,7 +7560,7 @@ extern "C" std::uint64_t crprobe_native_step_entry(std::uint64_t manager) {
   // Publication writes the callback slot only after verifying the continuation.
   if (original == nullptr) std::abort();
   g_native_step_entries.fetch_add(1, std::memory_order_relaxed);
-  if (manager == 0) return original(manager);
+  if (manager == 0 || replay::detached) return original(manager);
   std::uint64_t native_generation = 0;
   if (g_native_step_reentrant) {
     if (probe_native_render_hold_before_step(manager, native_generation)) return 0;
@@ -7609,7 +7626,13 @@ extern "C" std::uint64_t crprobe_native_step_entry(std::uint64_t manager) {
     probe_native_mailbox_process(manager);
   }
 
+  if (replay::in_branch() && !replay::branch_step(reinterpret_cast<void *>(manager), tick)) {
+    g_native_step_session_revision = 0;
+    g_native_step_reentrant = false;
+    return 0;
+  }
   const std::uint64_t result = original(manager);
+  if (replay::in_branch()) replay::branch_advanced(reinterpret_cast<void *>(manager));
   if (owned) {
     MatchState after = {};
     const bool after_live = engine_match_state(&after) && after.valid && !after.fixture &&
@@ -7798,61 +7821,100 @@ bool probe_native_step_carrier_published() {
          g_native_step_original.load(std::memory_order_acquire) != nullptr;
 }
 
+void *replay::capture_return(void *manager) {
+  std::uint64_t wrapper = 0, digest = 0;
+  std::uint32_t bytes = 0;
+  const char *reason = "";
+  if (!probe_create_snapshot(reinterpret_cast<std::uint64_t>(manager), &wrapper, &digest, &bytes, &reason))
+    return nullptr;
+  return reinterpret_cast<void *>(wrapper);
+}
+
+bool replay::capture_branch(void *manager, std::uint32_t generation, int tick, std::string &output) {
+  auto hooks = probe_tick_capture_hooks<TickCaptureOwner::stock_mailbox>();
+  hooks.source = "local-replay";
+  output.resize(hooks.full_observation_response_bytes);
+  if (!probe_normal_tick_mailbox::build_normal_tick_atomic_json_locked(
+      manager, generation, tick, output.data(), output.size(), hooks)) return false;
+  output.resize(std::strlen(output.c_str()));
+  return true;
+}
+
+bool replay::submit_action(std::uint64_t manager, int owner, const localstate::LocalAction &request,
+                           int tick, int due, char (&receipt)[768], bool *stale) {
+  if (stale) *stale = false;
+  char command[1024] = {};
+  const char *reason = "";
+  bool ok = false;
+  if (!request.ability) {
+    ProbeDeployRequest deploy = {};
+    if (!probe_resolve_hand_request(manager, owner, request.hand, request.x, request.y, &deploy, &reason) ||
+        deploy.root_card_id != request.expected_card) {
+      if (stale) *stale = true;
+      return false;
+    }
+    ok = probe_format_deploy(deploy, due - static_cast<int>(kProbeCommandAgeTicks) - 1, command,
+                             sizeof(command)) &&
+         probe_inject_command_json(manager, command, &reason);
+    if (ok) {
+      const char *form_name = deploy_card_form_name(deploy.form_code);
+      std::snprintf(receipt, sizeof(receipt),
+                    "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d,\"cardId\":%d,"
+                    "\"commandCardId\":%u,\"cardParameter\":%u,\"deckSlot\":%d,\"cost\":%d,\"formCode\":%d,"
+                    "\"formName\":\"%s\"}",
+                    due, tick, deploy.root_card_id, deploy.card_id, deploy.card_parameter, deploy.deck_slot,
+                    deploy.cost, deploy.form_code, form_name != nullptr ? form_name : "");
+    }
+  } else {
+    original_hero::AbilityRequest ability = {};
+    if (!original_hero::resolve_ready_ability_request(reinterpret_cast<void *>(manager), owner,
+                                                       request.object_index, request.secondary_index, &ability)) {
+      if (stale) *stale = true;
+      return false;
+    }
+    ok = original_hero::format_ability_command(ability, due - 2, command, sizeof(command)) &&
+         probe_inject_command_json(manager, command, &reason);
+    if (ok)
+      std::snprintf(receipt, sizeof(receipt),
+                    "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d}", due, tick);
+  }
+  return ok;
+}
+
 // local_runtime_bridge.inc:56-87 (CU-000293). The engine-thread consumer of the
 // LocalCommand mailbox: dequeue under the session lock, execute the original
 // native action outside it, then publish the receipt into the request the
 // submitter still owns. The two request kinds share this one handler and keep
 // their original offsets (deploy t=due-21/t2=due-1, ability t=due-2/t2=due-1).
+// FirstLight yes-delay's relative requests set due from this drain's tick
+// (cr_native_env.py queue_hand_action_next_tick and queue_ability_action_at).
 // No Python/ORT call and no control verb: the existing native executor is reused.
 static void local_command_process(std::uint64_t manager, std::int32_t tick) {
   std::vector<std::shared_ptr<localstate::LocalAction>> requests = localstate::session_take_actions();
   for (auto &request : requests) {
     if (!request) continue;
     char receipt[768] = {};
-    char command[1024] = {};
-    const int due = request->due > tick + 1 ? request->due : tick + 1;
+    const std::int64_t next_tick = static_cast<std::int64_t>(tick) + 1;
+    const std::int64_t scheduled_due = request->execute_after > 0
+        ? static_cast<std::int64_t>(tick) + request->execute_after
+        : (request->due > next_tick ? request->due : next_tick);
     bool ok = !request->cancelled.load() &&
               request->generation == localstate::session_generation() &&
               localstate::session_running() && request->observed >= 0 &&
               request->observed <= tick &&
               tick - request->observed <= localstate::kLocalMaxObservedAge &&
-              due <= tick + localstate::kLocalMaxDueAhead;
-    const char *reason = "";
-    if (ok && !request->ability) {
-      ProbeDeployRequest deploy = {};
-      ok = probe_resolve_hand_request(manager, 1, request->hand, request->x, request->y, &deploy, &reason) &&
-           deploy.root_card_id == request->expected_card &&
-           probe_format_deploy(deploy, due - static_cast<int>(kProbeCommandAgeTicks) - 1, command,
-                               sizeof(command)) &&
-           probe_inject_command_json(manager, command, &reason);
-      if (ok) {
-        const char *form_name = deploy_card_form_name(deploy.form_code);
-        std::snprintf(receipt, sizeof(receipt),
-                      "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d,\"cardId\":%d,"
-                      "\"commandCardId\":%u,\"cardParameter\":%u,\"deckSlot\":%d,\"cost\":%d,\"formCode\":%d,"
-                      "\"formName\":\"%s\"}",
-                      due, tick, deploy.root_card_id, deploy.card_id, deploy.card_parameter, deploy.deck_slot,
-                      deploy.cost, deploy.form_code, form_name != nullptr ? form_name : "");
-      }
-    } else if (ok) {
-      original_hero::AbilityRequest ability = {};
-      ok = original_hero::resolve_ready_ability_request(reinterpret_cast<void *>(manager), 1,
-                                                        request->object_index, request->secondary_index,
-                                                        &ability) &&
-           original_hero::format_ability_command(ability, due - 2, command, sizeof(command)) &&
-           probe_inject_command_json(manager, command, &reason);
-      if (ok)
-        std::snprintf(receipt, sizeof(receipt),
-                      "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d}", due, tick);
-    }
+              scheduled_due <= static_cast<std::int64_t>(tick) + localstate::kLocalMaxDueAhead &&
+              scheduled_due <= INT32_MAX;
+    const int due = ok ? static_cast<int>(scheduled_due) : -1;
+    if (ok) ok = replay::submit_action(manager, 1, *request, tick, due, receipt);
     if (!ok)
       std::snprintf(receipt, sizeof(receipt),
                     "{\"ok\":false,\"error\":\"native action rejected\",\"tick\":%d}", tick);
-    CRPROBE_LOGI("local-app command accepted=%d observed=%d queued=%d requestedDue=%d scheduledDue=%d card=%d",
-                 ok, request->observed, tick, request->due, due, request->expected_card);
+    CRPROBE_LOGI("local-app command accepted=%d observed=%d queued=%d requestedDue=%d executeAfter=%d scheduledDue=%d card=%d",
+                 ok, request->observed, tick, request->due, request->execute_after, due, request->expected_card);
     // The request is still owned by its submitter; a generation reset cannot
     // drop this receipt, exactly like the Android shared_ptr mailbox.
-    localstate::session_complete_action(request, receipt);
+    localstate::session_complete_action(request, receipt, ok ? due : -1);
   }
 }
 
@@ -7933,12 +7995,22 @@ static void probe_local_runtime_before_step(std::uint64_t manager, bool capture_
     if (!localstate::session_should_capture(tick, terminal, nullptr)) return;
     next_delta = localstate::session_event_delta();
   }
+  std::optional<replay::CompletedBattle> replay_record;
+  if (terminal && native_owner) {
+    replay_record = replay::seal(reinterpret_cast<void *>(manager), reinterpret_cast<void *>(world),
+                                 generation, epoch, result_code, battle.crowns_raw);
+  }
+  const localstate::TerminalCommit commit = replay_record
+      ? localstate::TerminalCommit{[](const void *record) {
+          replay::publish(*static_cast<const replay::CompletedBattle *>(record));
+        }, &*replay_record}
+      : localstate::TerminalCommit{};
   static thread_local std::unique_ptr<char[]> buffer;
   if (!buffer) {
     buffer.reset(new (std::nothrow) char[probe_normal_tick_mailbox::kFullObservationResponseBytes]);
   }
   if (!buffer) {
-    (void)localstate::session_capture_frame(tick, terminal, "", result_code, revision);
+    (void)localstate::session_capture_frame(tick, terminal, "", result_code, revision, nullptr, commit);
     return;
   }
   // local_runtime_bridge.inc:112-113: the delta scope wraps the exact capture
@@ -7953,7 +8025,7 @@ static void probe_local_runtime_before_step(std::uint64_t manager, bool capture_
   }
   if (!captured) CRPROBE_LOGE("local-app capture failed tick=%d", tick);
   (void)localstate::session_capture_frame(tick, terminal,
-      captured ? std::string(buffer.get()) : std::string(), result_code, revision, &next_delta);
+      captured ? std::string(buffer.get()) : std::string(), result_code, revision, &next_delta, commit);
 }
 
 static void probe_step_capture_before(std::uint64_t manager, bool capture_local,
@@ -20731,13 +20803,15 @@ extern "C" void crprobe_native_render_frame_tick(void) {
 extern "C" bool crprobe_runner_native_replay_body(void *owner, void *battle, void *command_array,
                                                   void (*original)(void *, void *, void *)) {
   if (original == nullptr) return false;
-  if (probe_native_render_mode()) {
-    original(owner, battle, command_array);
-    return true;
+  const bool local = replay::owns_native_prerun(owner);
+  if (!local && !probe_native_render_mode()) {
+    CRPROBE_LOGI("stock replay pre-run bypassed; headless matches use cold configure (owner=%p root=%p sidecar=%p)",
+                 owner, battle, command_array);
+    return false;
   }
-  CRPROBE_LOGI("stock replay pre-run bypassed; headless matches use cold configure (owner=%p root=%p sidecar=%p)",
-               owner, battle, command_array);
-  return false;
+
+  original(owner, battle, command_array);
+  return true;
 }
 
 extern "C" void crprobe_runner_lifecycle_body(void *controller, void (*original)(void *)) {
@@ -20911,7 +20985,9 @@ extern "C" void crprobe_runner_clock_body(void *controller, float delta_seconds,
                  static_cast<std::int32_t>(world_state), global_pause,
                  static_cast<unsigned long long>(game_app), game_app_pause, pending_event);
   }
-  original(controller, delta_seconds);
+  // The native clock receives scaled battle time. Keep the owner frame and
+  // player-selected speed intact while the branch drains its observations.
+  original(controller, replay::holds_battle_clock(controller) ? 0.0f : delta_seconds);
 }
 
 extern "C" bool crprobe_runner_alternate_update_body(void *controller, float delta_seconds,
@@ -20970,6 +21046,7 @@ extern "C" void crprobe_runner_game_state_load_body(void *manager_ptr, void *bat
                                                     void (*original)(void *, void *, void *, void *)) {
   if (original == nullptr) return;
   const std::uint64_t manager = reinterpret_cast<std::uint64_t>(manager_ptr);
+  if (replay::detached) return original(manager_ptr, battle, command_array, auxiliary);
   // B25/CU-000170: Android :8513-8514 treats a null-sidecar load of the
   // EXPECTED headless manager as the headless candidate. The configure lane
   // arms this exact handoff immediately before calling loadReplay.

@@ -29,10 +29,9 @@
 //      (flai_host_bootstrap.m:72/91 FLHostCreateRuntime/FLHostCreateLog).
 //      control_protocol=1 + port = crprobe_ios_server_port() so the runner talks
 //      to the in-process probe control server (FLPlatformRuntime.mm:487).
-//   5. import `_flort`; `_flort.load(model, schema, binding)` (g7_boot.py:96-113;
-//      flai_host_bootstrap.m:45 FLHostLoadOrt).
-//   6. emit `G7_BOOT_JSON {…}` + `G7_READY` / `G7_NOT_READY` — the SAME readiness
-//      predicate as the verified macCatalyst payload (g7_boot.py:126-142).
+//   5. import `_flort` and preload `general` with its staged schema and binding.
+//   6. emit `G7_BOOT_JSON {…}` + `G7_READY` / `G7_NOT_READY` after checking
+//      the Python stack and the pinned model inventory for this build.
 //   7. deferred, attach-aligned: when `crprobe_ios_engine_attached()==1` (or within
 //      G7_BOOT_ATTACH_TIMEOUT_MS) and the caller opted in with G7_BOOT_RUN_MATCH=1,
 //      call FLHostRunDeviceMatch (flai_host_bootstrap.m:98) and emit
@@ -43,7 +42,7 @@
 // Every missing prerequisite (probe absent, builtin registration fails, CPython
 // init fails, ORT model missing, runtime/log nil) is recorded in the JSON `errors`
 // map and the boot stops at the matching step; `G7_READY` is emitted only when the
-// full stack is present, exactly like g7_boot.py.  The match path runs only on an
+// full stack is present. The diagnostic match path runs only on an
 // explicit opt-in AND a real attached engine; otherwise it reports NOT_READY with
 // the reason — it never returns a synthetic frame/decision.
 //
@@ -55,7 +54,6 @@
 #import <dispatch/dispatch.h>
 #include <Python.h>
 #include <dlfcn.h>
-#include <dirent.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -64,6 +62,9 @@
 #include <stdio.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <sys/stat.h>
+
+#include "model_identity_generated.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -372,15 +373,26 @@ static void load_ort_session(void) {
 
     // GameOrtBootstrap.start(context) -> setModel(context, "general",
     // ModelSpec.general()): the product preloads the general policy under its
-    // ai id, and PolicyLease carries that identity into prepareMatch's check.
+    // ai id. The battle picker loads each selected policy with its catalog ABI.
     if (FLHostLoadOrtFromFile(model, g_schema_json, g_binding_json, "general") == 0) {
         g_facts.ort_loaded = 1;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Readiness predicate (identical to g7_boot.py:126-134).
+// Device readiness uses the model pins carried by this build.
 // ---------------------------------------------------------------------------
+static int staged_models_ready(const char *directory) {
+    char path[PATH_MAX];
+    for (size_t index = 0; index < kFLAIModelIdentityCount; ++index) {
+        struct stat info;
+        const char *artifact = kFLAIModelIdentities[index].artifact;
+        if (!path_join(path, sizeof(path), directory, artifact) ||
+            stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return 0;
+    }
+    return 1;
+}
+
 static int stack_ready(void) {
     char stdlib[PATH_MAX], payload[PATH_MAX], framework[PATH_MAX], firstlight[PATH_MAX];
     path_join(framework, sizeof(framework), g_frameworks_dir, "Python.framework/Python");
@@ -391,23 +403,13 @@ static int stack_ready(void) {
     int framework_ok = file_exists(framework);
     int stdlib_ok = (access(stdlib, F_OK) == 0);
     int payload_ok = file_exists(payload);
-    int numpy_ok = 0, models = 0;
+    int numpy_ok = 0;
 
     PyObject *numpy = PyImport_ImportModule("numpy");
     if (numpy != NULL) { numpy_ok = 1; Py_DECREF(numpy); }
     else { PyErr_Clear(); }
 
-    DIR *d = opendir(firstlight);
-    if (d != NULL) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            size_t n = strlen(ent->d_name);
-            if (n > 5 && strcmp(ent->d_name + n - 5, ".onnx") == 0) models++;
-        }
-        closedir(d);
-    }
-
-    return framework_ok && stdlib_ok && numpy_ok && payload_ok && models == 5 &&
+    return framework_ok && stdlib_ok && numpy_ok && payload_ok && staged_models_ready(firstlight) &&
            g_facts.ort_loaded && (g_runtime != NULL && g_log != NULL);
 }
 
@@ -669,7 +671,7 @@ __attribute__((constructor)) static void flai_boot_constructor(void) {
             g_facts.boot_fixture_rc = -1;
         }
 
-        // 6. readiness JSON + marker (identical predicate to g7_boot.py)
+        // 6. readiness JSON + marker for this product's staged resources
         g_ready = stack_ready();
         build_status_json(g_status_json, sizeof(g_status_json), g_ready);
         emit_json_line("G7_BOOT_JSON", g_status_json);

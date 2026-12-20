@@ -92,8 +92,8 @@ void telemetry_entry_stage_caller(TelemetryEntryRow row, std::uint64_t lr) {
   TelemetryEntryCallerStage &stage = g_telemetry_entry_callers[index];
   stage.sequence.store(1, std::memory_order_seq_cst);
   stage.lr = lr;
-  stage.generation = g_previous_generation.load(std::memory_order_acquire);
-  stage.state_epoch = g_previous_state_epoch.load(std::memory_order_acquire);
+  stage.generation = previousObservation().previous_generation.load(std::memory_order_acquire);
+  stage.state_epoch = previousObservation().previous_state_epoch.load(std::memory_order_acquire);
   stage.valid.store(true, std::memory_order_relaxed);
   stage.sequence.store(2, std::memory_order_release);
   g_telemetry_entry_caller_lock.store(false, std::memory_order_release);
@@ -187,8 +187,8 @@ void visibility_entry_stage_context(std::uint64_t key, const VisibilityMutationC
   }
   const std::uint32_t sequence = slot->sequence.load(std::memory_order_relaxed);
   slot->sequence.store(sequence + 1, std::memory_order_seq_cst);
-  slot->generation = g_previous_generation.load(std::memory_order_acquire);
-  slot->state_epoch = g_previous_state_epoch.load(std::memory_order_acquire);
+  slot->generation = previousObservation().previous_generation.load(std::memory_order_acquire);
+  slot->state_epoch = previousObservation().previous_state_epoch.load(std::memory_order_acquire);
   slot->key = key;
   slot->context = context;
   slot->valid = true;

@@ -36,17 +36,17 @@ bool character_state_card_is_allowlisted(std::int32_t card_id) {
 
 // Android 67-69.
 void begin_character_state_runtime_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_character_ring.begin(generation, state_epoch);
+  observationEvents().character_ring.begin(generation, state_epoch);
 }
 
 // Android 71-73.
 void reject_character_state_record(std::uint64_t generation, std::uint64_t state_epoch) {
-  g_character_ring.reject(generation, state_epoch);
+  observationEvents().character_ring.reject(generation, state_epoch);
 }
 
 // Android 75-77.
 [[maybe_unused]] std::uint64_t publish_character_state_record(TelemetryCharacterEvent record) {
-  return telemetry_ring_publish_record(g_character_ring, record.generation, record.state_epoch, record);
+  return telemetry_ring_publish_record(observationEvents().character_ring, record.generation, record.state_epoch, record);
 }
 
 // Android 79-84. Android requires `validated && present` on both sides. The

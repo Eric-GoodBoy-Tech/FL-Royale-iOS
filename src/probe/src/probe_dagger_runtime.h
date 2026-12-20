@@ -17,5 +17,6 @@ struct DaggerTargetContext {
 bool eta_dagger_source_context(const dagger_post_action::Owner&,std::uint64_t,DaggerSourceContext*);
 bool eta_tower_target_context(const dagger_post_action::Owner&,std::uint64_t,DaggerTargetContext*);
 bool dagger_prepare_owned_load(const MatchState&);
+void dagger_begin_analysis_epoch(const MatchState&);
 void dagger_end_owned_epoch();
 }

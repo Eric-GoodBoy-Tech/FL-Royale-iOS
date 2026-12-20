@@ -104,7 +104,7 @@ struct PhaseRuntimeCache : PhaseRuntimeCachePayload {
   std::atomic_flag lock = ATOMIC_FLAG_INIT;
 };
 
-PhaseRuntimeCache g_phase_runtime_cache[kPhaseRuntimeCacheCapacity];
+::crprobe::replay::WorldLocal<PhaseRuntimeCache[kPhaseRuntimeCacheCapacity]> g_phase_runtime_cache;
 std::atomic_flag g_phase_runtime_epoch_lock = ATOMIC_FLAG_INIT;
 std::atomic<bool> g_phase_runtime_resetting{false};
 std::atomic<std::uint32_t> g_phase_runtime_publishers{0};
@@ -166,15 +166,15 @@ void reset_phase_runtime_cache_payload(PhaseRuntimeCache *slot) {
 // oldest_retained (aggregator :1317), so commit must move it to the same
 // first-sequence value or a second epoch re-emits the prior epoch's slots.
 void commit_phase_runtime_epoch_locked(std::uint64_t generation, std::uint64_t state_epoch, bool clear_cache) {
-  g_phase_ring.generation.store(0, std::memory_order_release);
-  g_phase_ring.state_epoch.store(0, std::memory_order_release);
-  const std::uint64_t first = g_phase_ring.next_sequence.load(std::memory_order_acquire);
-  g_phase_ring.epoch_first.store(first, std::memory_order_release);
-  g_phase_ring.oldest_retained.store(first, std::memory_order_release);
-  g_phase_ring.overflow.store(0, std::memory_order_release);
-  g_phase_ring.rejected.store(0, std::memory_order_release);
+  observationEvents().phase_ring.generation.store(0, std::memory_order_release);
+  observationEvents().phase_ring.state_epoch.store(0, std::memory_order_release);
+  const std::uint64_t first = observationEvents().phase_ring.next_sequence.load(std::memory_order_acquire);
+  observationEvents().phase_ring.epoch_first.store(first, std::memory_order_release);
+  observationEvents().phase_ring.oldest_retained.store(first, std::memory_order_release);
+  observationEvents().phase_ring.overflow.store(0, std::memory_order_release);
+  observationEvents().phase_ring.rejected.store(0, std::memory_order_release);
   if (clear_cache) {
-    for (PhaseRuntimeCache &cache : g_phase_runtime_cache) {
+    for (PhaseRuntimeCache &cache : g_phase_runtime_cache.get()) {
       while (cache.lock.test_and_set(std::memory_order_acquire)) {
         // Cold lifecycle boundary: a pre-existing producer may finish.
       }
@@ -182,8 +182,8 @@ void commit_phase_runtime_epoch_locked(std::uint64_t generation, std::uint64_t s
       cache.lock.clear(std::memory_order_release);
     }
   }
-  g_phase_ring.state_epoch.store(state_epoch, std::memory_order_release);
-  g_phase_ring.generation.store(generation, std::memory_order_release);
+  observationEvents().phase_ring.state_epoch.store(state_epoch, std::memory_order_release);
+  observationEvents().phase_ring.generation.store(generation, std::memory_order_release);
 }
 
 // Android 230-243. The explicit begin boundary (drain -> lock -> commit).
@@ -192,7 +192,7 @@ void commit_phase_runtime_epoch_locked(std::uint64_t generation, std::uint64_t s
 // identity gate used by TelemetryRing::identity(); neither changes the
 // drain/lock/commit/reset ordering.
 void begin_phase_runtime_epoch(std::uint64_t generation, std::uint64_t state_epoch) {
-  if (g_phase_ring.identity(generation, state_epoch)) return;
+  if (observationEvents().phase_ring.identity(generation, state_epoch)) return;
   g_phase_runtime_resetting.store(true, std::memory_order_release);
   while (g_phase_runtime_publishers.load(std::memory_order_acquire) != 0) {
     // Drain records that passed the reset gate before capture was inactive.
@@ -203,7 +203,7 @@ void begin_phase_runtime_epoch(std::uint64_t generation, std::uint64_t state_epo
   commit_phase_runtime_epoch_locked(generation, state_epoch, true);
   g_phase_runtime_epoch_lock.clear(std::memory_order_release);
   g_phase_runtime_resetting.store(false, std::memory_order_release);
-  g_phase_ring.active.store(true, std::memory_order_release);
+  observationEvents().phase_ring.active.store(true, std::memory_order_release);
 }
 
 // Android 246-255.
@@ -225,20 +225,20 @@ std::uint64_t publish_phase_record(std::uint64_t generation, std::uint64_t state
   if (g_phase_runtime_resetting.load(std::memory_order_acquire)) return 0;
   g_phase_runtime_publishers.fetch_add(1, std::memory_order_acq_rel);
   if (g_phase_runtime_resetting.load(std::memory_order_acquire) ||
-      !g_phase_ring.identity(generation, state_epoch)) {
+      !observationEvents().phase_ring.identity(generation, state_epoch)) {
     g_phase_runtime_publishers.fetch_sub(1, std::memory_order_acq_rel);
     return 0;
   }
   record.generation = generation;
   record.state_epoch = state_epoch;
-  const std::uint64_t sequence = g_phase_ring.next_sequence.fetch_add(1, std::memory_order_acq_rel);
+  const std::uint64_t sequence = observationEvents().phase_ring.next_sequence.fetch_add(1, std::memory_order_acq_rel);
   record.sequence = sequence;
-  const std::uint64_t first = g_phase_ring.epoch_first.load(std::memory_order_acquire);
-  if (sequence >= first + kPhaseRingCapacity) g_phase_ring.overflow.fetch_add(1, std::memory_order_relaxed);
+  const std::uint64_t first = observationEvents().phase_ring.epoch_first.load(std::memory_order_acquire);
+  if (sequence >= first + kPhaseRingCapacity) observationEvents().phase_ring.overflow.fetch_add(1, std::memory_order_relaxed);
   const std::uint32_t index = static_cast<std::uint32_t>((sequence - 1) % kPhaseRingCapacity);
-  g_phase_ring.published_sequence[index].store(0, std::memory_order_relaxed);
-  g_phase_ring.records[index] = record;
-  g_phase_ring.published_sequence[index].store(sequence, std::memory_order_release);
+  observationEvents().phase_ring.published_sequence[index].store(0, std::memory_order_relaxed);
+  observationEvents().phase_ring.records[index] = record;
+  observationEvents().phase_ring.published_sequence[index].store(sequence, std::memory_order_release);
   g_phase_runtime_publishers.fetch_sub(1, std::memory_order_acq_rel);
   return sequence;
 }
@@ -263,7 +263,7 @@ bool update_phase_cache(std::uint64_t generation, std::uint64_t state_epoch, con
   if (object == nullptr) return false;
   const std::size_t start = phase_cache_hash(object);
   for (std::size_t probe = 0; probe < kPhaseRuntimeCacheCapacity; ++probe) {
-    PhaseRuntimeCache &slot = g_phase_runtime_cache[(start + probe) % kPhaseRuntimeCacheCapacity];
+    PhaseRuntimeCache &slot = g_phase_runtime_cache.get()[(start + probe) % kPhaseRuntimeCacheCapacity];
     if (slot.lock.test_and_set(std::memory_order_acquire)) continue;
     const bool match = slot.used && slot.object == reinterpret_cast<std::uintptr_t>(object) &&
                        slot.generation == generation && slot.state_epoch == state_epoch;
@@ -283,7 +283,7 @@ bool update_phase_cache(std::uint64_t generation, std::uint64_t state_epoch, con
     slot.lock.clear(std::memory_order_release);
     return true;
   }
-  g_phase_ring.rejected.fetch_add(1, std::memory_order_relaxed);
+  observationEvents().phase_ring.rejected.fetch_add(1, std::memory_order_relaxed);
   return false;
 }
 
@@ -312,7 +312,7 @@ bool copy_phase_cache(std::uint64_t generation, std::uint64_t state_epoch, const
   if (object == nullptr || result == nullptr) return false;
   const std::size_t start = phase_cache_hash(object);
   for (std::size_t probe = 0; probe < kPhaseRuntimeCacheCapacity; ++probe) {
-    PhaseRuntimeCache &slot = g_phase_runtime_cache[(start + probe) % kPhaseRuntimeCacheCapacity];
+    PhaseRuntimeCache &slot = g_phase_runtime_cache.get()[(start + probe) % kPhaseRuntimeCacheCapacity];
     if (slot.lock.test_and_set(std::memory_order_acquire)) continue;
     const bool match = slot.used && slot.object == reinterpret_cast<std::uintptr_t>(object) &&
                        slot.generation == generation && slot.state_epoch == state_epoch;
@@ -534,7 +534,7 @@ bool read_native_phase_snapshot(const ObjectView &object, std::uint64_t generati
     result->movement_delta_tick = cached.last_movement_tick;
   }
   if (result->movement_validated && phase_effective_speed_hook(object) && observation_tick >= 0 &&
-      (!require_phase_ring_identity || g_phase_ring.identity(generation, state_epoch))) {
+      (!require_phase_ring_identity || observationEvents().phase_ring.identity(generation, state_epoch))) {
     const std::int32_t effective = object.phase_effective.value;
     if (effective >= 0 && effective <= 100000) {
       // Android 779-783: dedupe and refresh the per-object effective-speed

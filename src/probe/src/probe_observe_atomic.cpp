@@ -1,6 +1,7 @@
 // Includes code adapted from FL Royale and FirstLight CR (Apache-2.0).
 // Modified for the FL Royale iOS port.
 
+#include "probe_review_scope.h"
 #include "probe_observe_atomic.h"
 
 #include <atomic>
@@ -2183,22 +2184,22 @@ bool resident_capture_phase_tail(void *context, ResidentCapturePhaseTail *out) {
   if (context == nullptr || out == nullptr) return false;
   const ResidentCaptureContext &capture = *static_cast<const ResidentCaptureContext *>(context);
   *out = ResidentCapturePhaseTail{};
-  out->identity = g_phase_ring.identity(capture.generation, capture.state_epoch);
+  out->identity = observationEvents().phase_ring.identity(capture.generation, capture.state_epoch);
   out->attested = g_ring_attested[5];
   out->installed = g_ring_installed[5];
-  out->next = g_phase_ring.next_sequence.load(std::memory_order_acquire);
-  out->rejected = out->identity ? g_phase_ring.rejected.load(std::memory_order_acquire) : 0;
+  out->next = observationEvents().phase_ring.next_sequence.load(std::memory_order_acquire);
+  out->rejected = out->identity ? observationEvents().phase_ring.rejected.load(std::memory_order_acquire) : 0;
   return true;
 }
 bool resident_capture_tower_tail(void *context, ResidentCaptureTowerTail *out) {
   if (context == nullptr || out == nullptr) return false;
   const ResidentCaptureContext &capture = *static_cast<const ResidentCaptureContext *>(context);
   *out = ResidentCaptureTowerTail{};
-  out->identity = g_tower_troop_runtime_generation.load(std::memory_order_acquire) == capture.generation &&
-                  g_tower_troop_runtime_state_epoch.load(std::memory_order_acquire) == capture.state_epoch;
+  out->identity = towerEvents().generation.load(std::memory_order_acquire) == capture.generation &&
+                  towerEvents().state_epoch.load(std::memory_order_acquire) == capture.state_epoch;
   out->attested = g_tower_troop_runtime_hooks_attested.load(std::memory_order_acquire);
   out->installed = g_tower_troop_runtime_hooks_installed.load(std::memory_order_acquire);
-  out->rejected = g_tower_troop_runtime_rejected_count.load(std::memory_order_acquire);
+  out->rejected = towerEvents().rejected_count.load(std::memory_order_acquire);
   return true;
 }
 // ===========================================================================
@@ -2452,13 +2453,19 @@ bool rich_project_object(const EntityRecord &record, std::uint64_t objects, std:
 }
 }  // namespace
 bool dagger_prepare_owned_load(const MatchState& owner) { return dagger_bind_and_begin(owner); }
+void dagger_begin_analysis_epoch(const MatchState& state) {
+  if (replay::detached && g_dagger_runtime_installed && g_chef_runtime_installed)
+    daggerEvents().dagger_state.begin({state.manager, state.world, state.generation, state.state_epoch});
+}
 void dagger_end_owned_epoch() {
-  std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+  std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
   // Owner/token invalidation is the port's mechanism for the reference's
   // combat-context close. The tower ring, next sequence, rejected counter,
   // identity and installation flags belong to begin/install, not to end
   // (Android tower_troop_runtime_telemetry.inc:62-69 has no end path).
-  g_dagger_state.reset();
+  daggerEvents().dagger_state.reset();
+  // A detached world owns the token above, not the live carrier bindings.
+  if (replay::detached) return;
   g_dagger_runtime_installed=false;
   g_chef_runtime_installed=false;
 }
@@ -3034,7 +3041,7 @@ bool encode_observe_atomic(const AtomicInputs &inputs, char *out, std::size_t ca
   // so the self-check evaluates the exact event arrays that will be written.
   telemetry_observe_capture(capture);
   {
-    std::lock_guard<std::recursive_mutex> lock(g_dagger_state.mutex);
+    std::lock_guard<std::recursive_mutex> lock(daggerEvents().dagger_state.mutex);
     snapshot_tower_troop_runtime(capture);
   }
 

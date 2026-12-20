@@ -14,10 +14,9 @@
 // is the same: one tokenised in-flight request, one mailbox, no game object
 // touched outside the game thread.
 //
-// Invariants preserved verbatim from the Android unit:
-//   * only the five catalog ids are accepted; the list matches
-
-//     hog26_proactive / hog26_measured);
+// Picker invariants:
+//   * only supported catalog ids are accepted, including Everlight when its
+//     installed catalog entry and resources admit a preload;
 //   * one in-flight request at a time: a second Battle click while a request
 //     is active or a ready record is queued returns true (the picker already
 //     owns the click) without calling the host;

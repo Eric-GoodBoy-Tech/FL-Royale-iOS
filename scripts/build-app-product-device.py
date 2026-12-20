@@ -159,8 +159,40 @@ def model_pins(directory):
         require(row['path'] == 'evidence/onnx-regen/models/' + name
                 and name not in expected, 'invalid model baseline path or duplicate')
         expected[name] = row['sha256']
-    require(len(expected) == 5, 'expected five baseline models')
+    require(expected, 'no baseline models configured')
     return pinned(directory, ROOT / 'src/runtime/models/MANIFEST.sha256', expected, expected=expected)
+
+
+REVIEW_GRAPH = 'v4_everlight_replay_value.onnx'
+REVIEW_BINDING = 'binding_everlight_replay_value.json'
+REVIEW_SHA = 'db2cf8122b008ba8eb4683cf52a4fb1e04f89d72d4e41932d7100f229d31f484'
+REVIEW_BINDING_SHA = 'a1fac1378723ae7c2e7f64109f104845d88898d7c6aa3ad9521f1a0f11471e21'
+
+
+def spatial_pins(directory):
+    table = (ROOT / 'src/runtime/bridge/flort_spatial.inc').read_text()
+    rows = dict(re.findall(r'\{"([a-z_]+\.onnx)", "([a-f0-9]{64})"\}', table))
+    require(set(rows) == {f'{role}_{part}.onnx' for role in ('play', 'review')
+                          for part in ('front', 'spatial', 'attention', 'back')} | {'play_joint.onnx'},
+            'incomplete spatial pins')
+    for name, sha in rows.items():
+        file = directory / 'everlight-spatial' / name
+        require(file.is_file() and not file.is_symlink() and digest(file) == sha,
+                f'{name} missing or changed, extract the matching models ZIP')
+    return rows
+
+
+def stage_review(directory, app):
+    source = directory / 'everlight-replay-strategy'
+    for name, sha in ((REVIEW_GRAPH, REVIEW_SHA), (REVIEW_BINDING, REVIEW_BINDING_SHA)):
+        path = source / name
+        require(not path.is_symlink() and path.resolve().is_relative_to(directory.resolve())
+                and digest(path) == sha, f'replay model input mismatch: {name}')
+    destination = app / 'firstlight'
+    shutil.copy2(source / REVIEW_GRAPH, destination / REVIEW_GRAPH)
+    binding = json.loads((source / REVIEW_BINDING).read_bytes())
+    binding['sha256'] = REVIEW_SHA
+    (destination / REVIEW_BINDING).write_text(json.dumps(binding, indent=2) + '\n')
 
 
 def stage_models(directory, app, models):
@@ -374,7 +406,7 @@ def inventory(app, sdk):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True, type=Path)
-    parser.add_argument('--data-root', type=Path, default=Path.home() / 'cr-data/porting')
+    parser.add_argument('--data-root', type=Path, default=Path.home() / 'fl-royale-ios-data')
     parser.add_argument('--preflight-only', action='store_true')
     parser.add_argument('--update-pins', action='store_true',
                         help='regenerate the checked-in device step/tower/joint pins from this '
@@ -396,6 +428,7 @@ def main():
     require(digest(app_input / 'Nulls Royale') == DEVICE_MAIN_SHA, 'main baseline mismatch')
     models = model_pins(model_dir)
     competitive_data = pinned(competitive_dir, ROOT / 'config/product-competitive-data.sha256')
+    spatial = spatial_pins(model_dir)
     pyxc = runtime / 'Python.xcframework'
     pybin = device_xcframework(pyxc, 'Python.framework')
     ortbin = device_xcframework(ort / 'onnxruntime.xcframework', 'onnxruntime.framework', static=True)
@@ -431,13 +464,15 @@ def main():
     dirty = output('git', '-C', ROOT, 'status', '--short').splitlines()
     source_before = source_snapshot(ROOT)
     inputs = {'device_main': DEVICE_MAIN_SHA, 'models': models, 'competitive_data': competitive_data,
+              'spatial': spatial, 'review': {REVIEW_GRAPH: REVIEW_SHA, REVIEW_BINDING: REVIEW_BINDING_SHA},
               'python': pinned_py, 'ort_static': pinned_ort, 'numpy': pinned_np,
               'device_dynload': {p.name: digest(p) for p in extensions},
               'source_files': {str(p.relative_to(ROOT)): digest(p)
                                for p in payload_files(payload) + files(abi)},
               'carrier_sources': {str(p.relative_to(ROOT)): digest(p) for p in
                                   (ROOT / 'src/runtime/bridge/flai_ios.c',
-                                   ROOT / 'src/runtime/bridge/flort_bridge_c.m')}}
+                                   ROOT / 'src/runtime/bridge/flort_bridge_c.m',
+                                   ROOT / 'src/runtime/bridge/flort_spatial.inc')}}
     protected_trees = {'original_app': app_input, 'python_framework': pybin.parent,
                        'ort_framework': ortbin.parent,
                        'stdlib_pure': stdlib, 'stdlib_device_extensions': dynload,
@@ -494,6 +529,9 @@ def main():
                              ('lib_flai_host.dylib', '_FLHostRegisterBuiltinModules'),
                              ('libflai_boot.dylib', '_flai_boot_')]:
             require(symbol in output('nm', '-gU', frameworks / name), f'export missing: {name}:{symbol}')
+        host_exports = output('nm', '-gU', frameworks / 'lib_flai_host.dylib')
+        for entry in ('OpenReview', 'ReviewCall', 'CloseReview'):
+            require('_FLHost' + entry in host_exports, f'missing replay bridge: {entry}')
         shutil.copytree(pybin.parent, frameworks / 'Python.framework', symlinks=False)
         target_stdlib = app / 'python/lib/python3.12'
         target_stdlib.parent.mkdir(parents=True)
@@ -519,6 +557,9 @@ def main():
             require(digest(target_stdlib / 'lib-dynload' / name) == sha,
                     f'copied device stdlib extension mismatch: {name}')
         stage_models(model_dir, app, models)
+        stage_review(model_dir, app)
+        for name in spatial:
+            shutil.copy2(model_dir / "everlight-spatial" / name, app / "firstlight" / name)
         for p in files(abi):
             if p.suffix == '.json':
                 shutil.copy2(p, app / 'firstlight' / p.name)
@@ -598,6 +639,8 @@ def main():
         # this profile pins are identical before and after signing.  A pin
         # refresh run writes the checked-in header; the next canonical run must
         # reproduce it byte for byte.
+        replay_patcher = ROOT / 'src/probe/tools/patch_battle_replay.py'
+        run('python3', replay_patcher, '--main', mainexe)
         joint_header = ROOT / 'src/probe/src/probe_joint_device_pin.h'
         run('python3', ROOT / 'tools/telemetry-3/scripts/gen_b04_profile.py',
             '--pristine', app_input / 'Nulls Royale', '--candidate', mainexe,
@@ -660,11 +703,10 @@ def main():
             '--input', mainexe, '--pristine', app_input / 'Nulls Royale')
         run('python3', ROOT / 'src/probe/tools/patch_native_step_device.py', '--verify',
             '--main', mainexe, '--pristine', app_input / 'Nulls Royale', '--structural-only')
-        run('python3', ROOT / 'src/probe/tools/patch_tower_post_action.py', '--device', '--verify',
-            '--main', mainexe, '--pristine', app_input / 'Nulls Royale',
-            '--header', ROOT / 'src/probe/src/probe_tower_device_pin.h',
-            '--manifest', build / 'tower-device.json')
+        # post-final verifies the tower entry, cave and slot bytes. Its
+        # full-image tower-stage pin was checked before the replay overlay.
         run('python3', ROOT / 'src/probe/tools/patch_app_buildtime.py', '--verify', '--app', app)
+        run('python3', replay_patcher, '--main', mainexe, '--verify')
         require('@loader_path/Frameworks/libflai_boot.dylib' in output('otool', '-L', mainexe),
                 'main lacks bootstrap LC_LOAD_DYLIB')
         require_boot_load(output('otool', '-l', mainexe))
@@ -672,8 +714,9 @@ def main():
         require(all(version_tuple(row['minos']) <= version_tuple(deployment['declared'])
                     or version_tuple(row['minos']) > version_tuple(deployment['sdk'])
                     for row in result.values() if 'minos' in row), 'final deployment target drift')
-        require(len([x for x in result if x.endswith('.onnx')]) == 5, 'model count wrong')
-        for name, sha in models.items():
+        require({name for name in result if name.endswith('.onnx')}
+                == {'firstlight/' + name for name in (*models, *spatial, REVIEW_GRAPH)}, 'bundled models differ from pins')
+        for name, sha in {**models, **spatial, REVIEW_GRAPH: REVIEW_SHA}.items():
             require(result['firstlight/' + name]['sha256'] == sha, f'copied model drift: {name}')
         for name, sha in competitive_data.items():
             part = f'app/native_runner/data/competitive/{name}'
@@ -693,7 +736,7 @@ def main():
                     'source': {'head': head, 'dirty_paths': dirty, 'files': source_before}, 'inputs': inputs,
                     'deployment': deployment,
                     'outputs': result, 'copy_inventory': {
-                        'models': sorted(models), 'python_framework_slice': 'ios-arm64',
+                        'models': sorted((*models, *spatial, REVIEW_GRAPH)), 'python_framework_slice': 'ios-arm64',
                         'stdlib': 'runtime/Python.xcframework/lib/python3.12',
                         'stdlib_extensions': 'runtime/Python.xcframework/ios-arm64/lib-arm64/python3.12',
                         'numpy_slice': 'ios-arm64-iphoneos',

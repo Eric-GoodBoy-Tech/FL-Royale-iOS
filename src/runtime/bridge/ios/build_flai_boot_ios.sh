@@ -20,7 +20,7 @@ set -euo pipefail
 
 IOS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"     # porting/src/runtime/bridge/ios
 AI="$(cd "$IOS/../.." && pwd)"                          # porting/ai-ios
-DATA_ROOT="${CR_DATA_ROOT:-$HOME/cr-data/porting}"
+DATA_ROOT="${CR_DATA_ROOT:-$HOME/fl-royale-ios-data}"
 OUT="${OUT:-$IOS/build_ios}"
 LOG="$OUT/flai_boot.build.log"
 DEPLOY="${DEPLOY:-15.1}"
