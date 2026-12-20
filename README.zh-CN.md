@@ -66,7 +66,7 @@ cmake --build ../flroyale-build-ios
 
 ## 许可证
 
-移植部分的原创代码和改动采用 [MIT]。上游代码继续使用 [Apache-2.0]，来源和署名见 [NOTICE]。
+移植部分的原创代码和改动采用 [MIT-NC]，仅允许非商业用途，商业用途需另行获得许可。上游代码继续使用 [Apache-2.0]，来源和署名见 [NOTICE]。
 
 [FL Royale]: https://github.com/Jaasssoooonnnnn/FL-Royale
 [Releases]: https://github.com/Eric-GoodBoy-Tech/FL-Royale-iOS/releases
@@ -75,6 +75,6 @@ cmake --build ../flroyale-build-ios
 [Python macOS 版]: https://www.python.org/downloads/macos/
 [Python iOS 版]: https://github.com/beeware/Python-Apple-support/releases/tag/3.12-b10
 [ONNX Runtime iOS 版]: https://onnxruntime.ai/docs/install/#install-on-ios
-[MIT]: LICENSE
+[MIT-NC]: LICENSE
 [Apache-2.0]: LICENSE-APACHE
 [NOTICE]: NOTICE
