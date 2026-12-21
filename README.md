@@ -4,6 +4,8 @@ English · [简体中文](README.zh-CN.md)
 
 An iOS port of [FL Royale] 1.8-r1. Play offline against an AI opponent, review the replay alongside AI recommendations, or take over the match and try another play.
 
+[Engine architecture and interfaces](docs/engine-architecture.md)
+
 ## Install
 
 Download the latest install kit from [Releases]. It includes the runtime. Follow the README inside the kit to sign and install the app, or copy the prompt below.
