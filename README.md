@@ -4,7 +4,21 @@ English · [简体中文](README.zh-CN.md)
 
 An iOS port of [FL Royale] 1.8-r1. Play offline against an AI opponent, review the replay alongside AI recommendations, or take over the match and try another play.
 
-[Engine architecture and interfaces](docs/engine-architecture.md)
+## Reusable native engine
+
+Replay tools and policy adapters can use the same native battle simulation as the iOS app. The in-process `World` interface opens an independent match from a replay or a snapshot. Callers can advance it one tick at a time, submit actions, and read battle state. This supports replay analysis and testing alternative plays from the same position. The interface uses the native CR runtime and matching game content. [Engine architecture and interfaces](docs/engine-architecture.md)
+
+On an Apple M5 running the Mac Catalyst build, one simulation replayed a 6,111-tick match at a **median 83,448 ticks/s** across six runs after warm-up. The timer covered the native step loop.
+
+| Ticks advanced from a checkpoint | Median | P95 |
+| ---: | ---: | ---: |
+| 5 | 0.257 ms | 0.341 ms |
+| 10 | 0.309 ms | 0.434 ms |
+| 15 | 0.370 ms | 0.502 ms |
+| 19 | 0.413 ms | 0.621 ms |
+| 20 | 0.420 ms | 0.621 ms |
+
+Checkpoint timing covers restoring a checkpoint, advancing the native simulation, and capturing a new checkpoint. All 735 generated snapshots matched the corresponding snapshots from uninterrupted playback byte for byte. The median snapshot size was 10.6 KiB.
 
 ## Install
 
