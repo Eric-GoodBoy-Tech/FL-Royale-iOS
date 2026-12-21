@@ -171,10 +171,12 @@ bool ReplayStrip::up(void *view, void *event) {
   }
   auto *ctrl = native<void *(*)()>(0x40A534)();
   if (s.pressed < 0 || !ctrl || !field<void *>(ctrl, 0x50)) return true;
-  const int target = s.pressed/20*20;
+  const int target = s.pressed;
+  StripCheckpoint checkpoint;
+  if (!checkpoint.prepare(ctrl, target)) return true;
   r.reset_choice();
   native<void (*)(void *, bool)>(0x128088)(r.hud, true);
-  r.chart.seek(ctrl, target);
+  r.chart.seek(ctrl, target, &checkpoint);
   native<void (*)(void *, bool)>(0x1280FC)(r.hud, true);
   s.select_group(s.pressed);
   return true;

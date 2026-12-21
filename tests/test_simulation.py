@@ -27,6 +27,7 @@ class SimulationTest(unittest.TestCase):
             function(replay, 'template <class T>\nT field('),
             replay[replay.index('struct ReplaySnapshotView {'):replay.index('dispatch_queue_t prediction_queue()')],
             function(replay, 'std::uint32_t next_generation('),
+            function(replay, 'void *advance_replay_packet('),
             function(branch, 'void retain_submitted('),
             function(branch, 'bool branch_recordable('),
         )))

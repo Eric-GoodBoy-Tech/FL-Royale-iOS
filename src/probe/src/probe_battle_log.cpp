@@ -3,6 +3,7 @@
 #include "probe_replay_navigation.h"
 #include "probe_local_engine_hooks.h"
 #include <cmath>
+#include <cstring>
 #include "probe_replay_carrier.h"
 #include "probe_state_envelope.h"
 #include "battle_log/filter_captions.h"

@@ -1,6 +1,8 @@
 // A single display-list child of replay_time_controls. The engine supplies
 // the parent transform, colour, touch capture and cancellation.
 namespace {
+#include "probe_replay_seek.inc"
+
 struct ReplayChart {
   using Clock = std::chrono::steady_clock;
   using Rect = filter_menu::Rect;
@@ -264,7 +266,7 @@ struct ReplayChart {
     return true;
   }
 
-  void seek(void *ctrl, int target) {
+  void seek(void *ctrl, int target, StripCheckpoint *checkpoint = nullptr) {
     void *presenter = field<void *>(ctrl, 0x50);
     const int last_index = native<int (*)(void *)>(0x40EAE8)(ctrl) - 1;
     if (last_index >= 0) {
@@ -273,7 +275,7 @@ struct ReplayChart {
       const auto table = field<std::uintptr_t *>(presenter, 0);
       reinterpret_cast<void (*)(void *, float)>(table[0x9E0 / 8])(
           presenter, float(destination / 20 - frame->tick / 20));
-      native<void (*)(void *, int)>(0x40C65C)(ctrl, destination);
+      StripCheckpoint::seek(ctrl, destination, checkpoint);
       native<void (*)(void *)>(0x12893C)(hud);
     }
   }

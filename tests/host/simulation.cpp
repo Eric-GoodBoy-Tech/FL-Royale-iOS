@@ -91,8 +91,30 @@ void *capture_return(void *ptr) {
 }
 void *analysis_root(const char *s) { return const_cast<char*>(s); }
 void release_analysis_root(void*) {}
+struct Controller {
+  char pad[0x170]{};
+  void *entries;
+  int capacity, count;
+  void *received = nullptr;
+};
 template<class T> T native(int offset) {
   switch (offset) {
+    case 0x40EAE8: return (T)(void*)+[](void *p){return static_cast<Controller*>(p)->count;};
+    case 0x40EB14: return (T)(void*)+[](void *p,int i){
+      auto *table = static_cast<char*>(static_cast<Controller*>(p)->entries);
+      return *reinterpret_cast<int*>(table + i*16);
+    };
+    case 0x40C65C: return (T)(void*)+[](void *p,int t){
+      auto &ctrl = *static_cast<Controller*>(p);
+      auto *table = static_cast<char*>(ctrl.entries);
+      assert(!detached);
+      for (int i = ctrl.count-1; i >= 0; --i) {
+        if (*reinterpret_cast<int*>(table+i*16) > t) continue;
+        ctrl.received = *reinterpret_cast<void**>(table+i*16+8);
+        return;
+      }
+      std::abort();
+    };
     case 0x89390: case 0x5B8204: return (T)(void*)+[]()->void*{return nullptr;};
     case 0x116ACC4: return (T)(void*)+[](size_t)->void*{return new Manager;};
     case 0x711078: return (T)(void*)+[](void*,int,void*,void*,int){};
@@ -149,6 +171,13 @@ template<class T> T native(int offset) {
   }
 }
 // WORLD IMPLEMENTATION
+namespace strip {
+template<class T> T &field(void *p, size_t n) {
+  return *reinterpret_cast<T*>(static_cast<char*>(p) + n);
+}
+#include "probe_replay_seek.inc"
+}
+
 }  // namespace replay
 }  // namespace crprobe
 #include "probe_simulation.inc"
@@ -312,7 +341,49 @@ void exercise() {
   assert(start.advance_to(124) == Rollout::failed);
   assert(opening->observe(a) && opening->tick() == 123);
 }
+void strip_seek() {
+  using strip::StripCheckpoint;
+  Manager start, expected, end;
+  start.tick = 120;
+  start.append(110, 128, 1);
+  start.append(121, 135, 2);
+  start.append(134, 155, 1);
+  expected.tick = 140;
+  expected.value = 3;
+  expected.append(134, 155, 1);
+  end.tick = 220;
+  StripCheckpoint::Entry entries[] = {{120,0,capture_return(&start)},
+      {140,0,capture_return(&expected)}, {220,0,capture_return(&end)}};
+  Controller ctrl{{},entries,3,3};
+  auto jump = [&](int target, int value, int pending, bool hit) {
+    StripCheckpoint cp;
+    assert(cp.prepare(&ctrl,target));
+    assert(bool(cp.owned) != hit);
+    StripCheckpoint::seek(&ctrl,target,&cp);
+    assert(ctrl.entries == entries && entries[0].tick == 120 && packets == 3 + !hit);
+    auto view = snapshot_bytes(ctrl.received);
+    assert(view.data[3] == target && view.data[4] == value && view.data[5] == pending);
+    if (target == 140) {
+      auto direct = snapshot_bytes(entries[1].packet);
+      assert(view.size == direct.size && !std::memcmp(view.data,direct.data,view.size));
+    }
+  };
+  jump(140,3,1,true);
+  jump(135,3,1,false);
+  jump(125,0,3,false);
+  jump(130,1,2,false);
+  entries[1].tick = 141; // force the same target to come from the previous checkpoint
+  jump(140,3,1,false);
+  entries[1].tick = 140;
+  for (int target : {119,201,221}) {
+    StripCheckpoint cp;
+    assert(!cp.prepare(&ctrl,target) && !cp.owned && ctrl.entries == entries);
+  }
+  assert(packets == 3 && !reads && !detached);
+  for (auto &entry : entries) native<Release>(0x70ECC0)(entry.packet);
+}
 int main() {
+  strip_seek();
   exercise();
   assert(!live && !reads && !packets && !detached);
 }

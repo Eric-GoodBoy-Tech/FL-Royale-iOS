@@ -55,6 +55,8 @@ void branch_advanced(void *manager);
 bool branch_step(void *manager, int tick);
 bool branch_recordable(void *command, void *queue, bool (*forward)(void *));
 void *capture_return(void *manager);
+// Returns an owned native packet, or null without changing the visible world.
+void *advance_replay_packet(void *packet, int anchor, int target);
 bool capture_branch(void *manager, std::uint32_t generation, int tick, std::string &output);
 bool submit_action(std::uint64_t manager, int owner, const localstate::LocalAction &request,
                    int tick, int due, char (&receipt)[768], bool *stale = nullptr);

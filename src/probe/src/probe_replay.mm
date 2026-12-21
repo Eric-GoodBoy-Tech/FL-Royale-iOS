@@ -714,6 +714,18 @@ bool read_review_frame(void *owner, ReviewFrame &frame) {
   return true;
 }
 
+void *advance_replay_packet(void *packet, int anchor, int target) {
+  // Use the same private engine as World::restore/step, without recording
+  // policy observations or copying the native result into a byte vector.
+  AnalysisWorld world;
+  AnalysisScope scope(world.context);
+  if (!world.decode(snapshot_bytes(packet), anchor, next_generation())) return nullptr;
+  for (int tick = anchor; tick < target; ++tick) {
+    if (world.ended() || !world.step_once(tick)) return nullptr;
+  }
+  return capture_return(world.manager);
+}
+
 void before_owner_update(void *owner) {
   if (!viewing.owner || owner != viewing.owner) return;
   const auto mode = field<int>(owner, 0x30);
